@@ -67,11 +67,13 @@ Why ``ExecutionAPIRoute`` is needed:
 # Disable future annotations in this file to work around https://github.com/fastapi/fastapi/issues/13056
 # ruff: noqa: I002
 
+import inspect
 from typing import Any, get_args
 
 import structlog
 import svcs
 from fastapi import Depends, HTTPException, Request, Response, status
+from fastapi.dependencies.models import Dependant
 from fastapi.params import Security as SecurityParam
 from fastapi.routing import APIRoute
 from fastapi.security import HTTPBearer, SecurityScopes
@@ -79,8 +81,12 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from airflow.api_fastapi.auth.tokens import JWTGenerator, JWTValidator
+from airflow.api_fastapi.common.db.common import _get_async_session
 from airflow.api_fastapi.execution_api.datamodels.token import TIClaims, TIToken, TokenScope
-from airflow.api_fastapi.execution_api.deps import DepContainer
+from airflow.api_fastapi.execution_api.deps import DepContainer, SessionDep
+from airflow.models.taskinstance import TaskInstance
+from airflow.models.taskinstancehistory import TaskInstanceHistory
+from airflow.utils.state import TaskInstanceState
 
 log = structlog.get_logger(logger_name=__name__)
 
@@ -144,10 +150,69 @@ class JWTBearer(HTTPBearer):
 _jwt_bearer = JWTBearer()
 
 
+def _writes_through_async_session(route: APIRoute) -> bool:
+    pending: list[Dependant] = [route.dependant]
+    while pending:
+        dependant = pending.pop()
+        # Cadwyn wraps dependency callables when it builds the versioned routes.
+        if dependant.call is not None and inspect.unwrap(dependant.call) is _get_async_session:
+            return True
+        pending.extend(dependant.dependencies)
+    return False
+
+
+def fence_task_execution(
+    request: Request,
+    session: SessionDep,
+    token: TIToken = Depends(_jwt_bearer),
+) -> None:
+    """Serialize mutations with execution retirement, including logical-coordinate writes."""
+    if request.method in {"GET", "HEAD", "OPTIONS"} or request.scope.get("execution_api_fenced"):
+        return
+    route = request.scope.get("route")
+    # Must skip: this request's row lock would deadlock a write on the route's own async connection.
+    if isinstance(route, APIRoute) and _writes_through_async_session(route):
+        return
+    if token.claims.scope not in getattr(route, "allowed_token_types", frozenset({"execution"})):
+        return
+    # Callback and connection-test tokens identify other workloads, not a task execution.
+    if token.claims.scope != "execution" and "task_instance_id" not in request.path_params:
+        return
+    if "task_instance_id" in request.path_params and str(request.path_params["task_instance_id"]) != str(
+        token.id
+    ):
+        return
+    current_id = session.scalar(
+        select(TaskInstance.id).where(TaskInstance.id == token.id).with_for_update(of=TaskInstance)
+    )
+    if current_id is not None:
+        request.scope["execution_api_fenced"] = True
+        return
+    retired_state = session.scalar(
+        select(TaskInstanceHistory.state)
+        .where(TaskInstanceHistory.task_instance_id == token.id)
+        .with_for_update(of=TaskInstanceHistory)
+    )
+    if retired_state is None:
+        if "task_instance_id" in request.path_params:
+            return
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"reason": "scope_not_found", "message": "Task instance not found"},
+        )
+    if retired_state == TaskInstanceState.UP_FOR_RESCHEDULE:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"reason": "execution_replaced", "message": "This task execution was replaced"},
+        )
+    request.scope["execution_api_fenced"] = True
+
+
 async def require_auth(
     security_scopes: SecurityScopes,
     request: Request,
     token: TIToken = Depends(_jwt_bearer),
+    _execution_fence: None = Depends(fence_task_execution),
 ) -> TIToken:
     """
     Security dependency that enforces token type and ``ti:self`` scope.
