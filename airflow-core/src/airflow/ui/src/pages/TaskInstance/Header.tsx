@@ -35,6 +35,7 @@ import { MarkTaskInstanceAsButton } from "src/components/MarkAs";
 import { NotePreview } from "src/components/NotePreview";
 import { PluginActions } from "src/components/PluginActions";
 import ReactMarkdown from "src/components/ReactMarkdown";
+import { SmoothOperatorButton } from "src/components/SmoothOperator/SmoothOperator";
 import { TeamName } from "src/components/TeamName";
 import Time from "src/components/Time";
 
@@ -99,7 +100,10 @@ export const Header = ({ taskInstance }: { readonly taskInstance: TaskInstanceRe
           {
             label: translate(`taskInstance.stateReasonSummary.${stateReasonDisplayed.titleKey}`, {
               totalTries: taskInstance.max_tries + 1,
-              tryNumber: taskInstance.try_number,
+              tryNumber:
+                taskInstance.state === "up_for_retry"
+                  ? Math.max(1, taskInstance.try_number - 1)
+                  : taskInstance.try_number,
             }),
             value: (
               // A reason can run to a whole traceback, so the stat shows its first line and the
@@ -191,6 +195,7 @@ export const Header = ({ taskInstance }: { readonly taskInstance: TaskInstanceRe
               buttonProps={{ bg: "bg", variant: "outline" }}
               entity={{ destination: "task_instance", taskInstance }}
             />
+            <SmoothOperatorButton operatorName={taskInstance.operator_name} taskId={taskInstance.task_id} />
           </>
         }
         icon={<MdOutlineTask />}
