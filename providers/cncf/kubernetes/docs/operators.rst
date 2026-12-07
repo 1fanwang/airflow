@@ -74,6 +74,16 @@ You can print out the Kubernetes manifest for the pod that would be created at r
 
     k.dry_run()
 
+Workload failure causes
+^^^^^^^^^^^^^^^^^^^^^^
+
+On Task SDK versions that accept failure causes, KubernetesPodOperator attaches the observed
+workload cause to its existing failure exception. It uses the same documented disruption
+signals as the :doc:`Kubernetes executor <kubernetes_executor>`, but reads the workload pod
+rather than the Airflow worker pod. ``OOMKilled`` and node-pressure eviction remain diagnostic
+reasons without an infrastructure category. A missing pod alone does not establish a cause.
+Older Task SDK versions retain their existing behavior.
+
 Pod events in the task log
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
