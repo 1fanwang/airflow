@@ -348,3 +348,8 @@ the reason without a failure kind. Other failures, such as
 ``OOMKilled``, a bare ``Evicted`` or a pod deletion without that condition, leave the failure kind unset
 and report the Kubernetes reason only. Failure listeners receive both values, as described in
 :doc:`apache-airflow:administration-and-deployment/listeners`.
+
+The provider publishes confirmed disruption tokens as the ``KubernetesFailureReason`` ``StrEnum``
+in ``airflow.providers.cncf.kubernetes.kubernetes_helper_functions``. Their serialized values
+remain Kubernetes reason strings. Other diagnostic reasons remain strings without an infrastructure
+classification.

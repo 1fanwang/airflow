@@ -22,7 +22,9 @@ import re
 import string
 import time
 from datetime import datetime, timedelta
+from enum import StrEnum
 from queue import Queue
+from typing import TYPE_CHECKING
 from unittest import mock
 from uuid import uuid4
 
@@ -50,6 +52,7 @@ from airflow.providers.cncf.kubernetes.executors.kubernetes_executor import (
 from airflow.providers.cncf.kubernetes.executors.kubernetes_executor_types import (
     ADOPTED,
     TASK_INSTANCE_ID_LABEL,
+    FailureDetails,
     KubernetesJob,
     KubernetesResults,
     KubernetesWatch,
@@ -80,6 +83,9 @@ from tests_common.test_utils.version_compat import (
     AIRFLOW_V_3_3_PLUS,
     AIRFLOW_V_3_4_PLUS,
 )
+
+if TYPE_CHECKING:
+    from pytest_mock import MockerFixture
 
 try:
     # Check whether a module-level function from stats is importable.
@@ -5312,7 +5318,12 @@ class TestKubernetesExecutorFailureCause:
             pytest.param({"pod_status": "Failed"}, None, id="no-reason"),
         ],
     )
-    def test_failed_pod_reports_its_cause(self, failure_details, expected, mocker):
+    def test_failed_pod_reports_its_cause(
+        self,
+        failure_details: FailureDetails,
+        expected: tuple[str | None, str | None] | None,
+        mocker: MockerFixture,
+    ) -> None:
         executor = KubernetesExecutor()
         executor.kube_scheduler = mocker.create_autospec(AirflowKubernetesScheduler, instance=True)
         key = TaskInstanceUuid(uuid4())
@@ -5333,4 +5344,7 @@ class TestKubernetesExecutorFailureCause:
         info = f"Pod failed because of {failure_details.get('pod_reason')}"
         assert executor.event_buffer == {key: (State.FAILED, info)}
         assert executor.running == set()
-        assert executor.get_task_failure_info(key) == expected
+        cause = executor.get_task_failure_info(key)
+        assert cause == expected
+        if cause is not None and cause[0] is not None:
+            assert isinstance(cause[1], StrEnum)
