@@ -31,6 +31,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy.sql.selectable import Select
 
+from airflow._shared.observability.metrics import stats
 from airflow._shared.secrets_masker import mask_secret
 from airflow._shared.state import TaskScope
 from airflow._shared.timezones.timezone import datetime
@@ -38,8 +39,12 @@ from airflow.api_fastapi.auth.managers.simple.user import SimpleAuthManagerUser
 from airflow.api_fastapi.core_api.services.public import task_instances as task_instances_service
 from airflow.dag_processing.bundles.manager import DagBundlesManager
 from airflow.dag_processing.dagbag import DagBag, sync_bag_to_db
+from airflow.executors.base_executor import BaseExecutor
+from airflow.executors.workloads.types import TaskInstanceUuid
 from airflow.jobs.job import Job
+from airflow.jobs.scheduler_job_runner import SchedulerJobRunner
 from airflow.jobs.triggerer_job_runner import TriggererJobRunner
+from airflow.listeners import hookimpl
 from airflow.models import DagModel, DagRun, Log, TaskInstance
 from airflow.models.dag_version import DagVersion
 from airflow.models.dagbundle import DagBundleModel
@@ -72,6 +77,16 @@ from tests_common.test_utils.mock_operators import MockOperator
 from tests_common.test_utils.taskinstance import create_task_instance
 from tests_common.test_utils.team import attach_dag_to_team
 from unit.listeners.class_listener import ClassBasedListener
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from fastapi.testclient import TestClient
+    from pytest_mock import MockerFixture
+
+    from airflow._shared.state import TaskFailureKind
+
+    from tests_common.pytest_plugin import DagMaker
 
 pytestmark = pytest.mark.db_test
 
@@ -3247,6 +3262,39 @@ class TestGetTaskInstanceTry(TestTaskInstanceEndpoint):
         assert response.status_code == 200
         assert response.json()["state_reason"] == "auth error, do not retry"
 
+    @pytest.mark.parametrize("retries", [0, 1], ids=["final-failure", "next-try-succeeds"])
+    def test_executor_reason_belongs_to_the_failed_try(
+        self, test_client: TestClient, dag_maker: DagMaker, session: Session, retries: int
+    ) -> None:
+        with dag_maker(dag_id="executor_reason", session=session, serialized=True):
+            MockOperator(task_id="task", retries=retries)
+        run = dag_maker.create_dagrun()
+        (attempt,) = run.get_task_instances(session=session)
+        attempt.state = State.QUEUED
+        attempt.try_number = 1
+        session.flush()
+        executor = BaseExecutor()
+        executor.fail(key=TaskInstanceUuid(attempt.id), reason="WorkerLost")
+        SchedulerJobRunner(job=Job(), executors=[executor])._process_executor_events(
+            executor=executor, session=session
+        )
+        if retries:
+            (successor,) = run.get_task_instances(session=session)
+            successor.set_state(state=State.SUCCESS, session=session)
+            session.commit()
+
+        path = f"/dags/{run.dag_id}/dagRuns/{run.run_id}/taskInstances/task"
+        failed = test_client.get(f"{path}/tries/1")
+        current = test_client.get(path)
+        assert failed.status_code == current.status_code == 200
+        assert (failed.json()["state"], failed.json()["state_reason"]) == ("failed", "WorkerLost")
+        expected = (2, "success", None) if retries else (1, "failed", "WorkerLost")
+        assert (
+            current.json()["try_number"],
+            current.json()["state"],
+            current.json()["state_reason"],
+        ) == expected
+
     @pytest.fixture
     def masked_secret(self):
         from airflow._shared.secrets_masker import _secrets_masker
@@ -4678,6 +4726,7 @@ class TestPostClearTaskInstances(TestTaskInstanceEndpoint):
             prevent_running_task=False,
             run_on_latest_version=False,
             whole_task_keys=set(),
+            keep_task_state=False,
         )
 
     def test_clear_taskinstance_is_called_with_invalid_task_ids(self, test_client, session):
@@ -5383,9 +5432,13 @@ class TestPostClearTaskInstances(TestTaskInstanceEndpoint):
         assert self._task_state_rows(session, dag_id)
 
     @pytest.mark.db_test
-    @mock.patch.object(MetastoreBackend, "clear", side_effect=RuntimeError("boom"))
+    @mock.patch(
+        "airflow.models.taskinstance._discard_task_state_store",
+        autospec=True,
+        side_effect=RuntimeError("boom"),
+    )
     def test_clear_task_state_store_discard_failure_fails_request(self, mock_clear, test_client, session):
-        """A backend.clear() failure fails the whole request instead of reporting a partial clear as success."""
+        """A discard failure fails the whole request instead of reporting a partial clear as success."""
         dag_id = "example_python_operator"
         self.create_task_instances(
             session,
@@ -5548,6 +5601,26 @@ class TestPostClearTaskInstances(TestTaskInstanceEndpoint):
         assert response.status_code == 200
         response_tis = response.json()["task_instances"]
         assert sorted((ti["task_id"], ti["map_index"]) for ti in response_tis) == expected
+
+    def test_clear_lists_task_instances_in_the_order_they_ran(self, test_client, dag_maker, session):
+        dag_id = "clear_in_execution_order"
+        with dag_maker(session=session, dag_id=dag_id, start_date=DEFAULT_DATETIME_1, serialized=True):
+            for task_id in ("a", "b", "c", "d"):
+                BaseOperator(task_id=task_id)
+        dr = dag_maker.create_dagrun(run_id="run1", logical_date=DEFAULT_DATETIME_1)
+        started = {"c": 1, "a": 2, "d": 3, "b": 4}
+        for ti in dr.get_task_instances(session=session):
+            ti.start_date = DEFAULT_DATETIME_1 + timedelta(minutes=started[ti.task_id])
+            ti.state = State.SUCCESS
+        session.commit()
+
+        response = test_client.post(
+            f"/dags/{dag_id}/clearTaskInstances",
+            json={"dry_run": True, "only_failed": False, "dag_run_id": dr.run_id},
+        )
+
+        assert response.status_code == 200
+        assert [ti["task_id"] for ti in response.json()["task_instances"]] == ["c", "a", "d", "b"]
 
 
 class TestPostClearTaskInstancesDependentDags(TestTaskInstanceEndpoint):
@@ -6764,6 +6837,35 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
         assert response2.status_code == 200
         assert response2.json()["state"] == state
         assert listener.state == listener_state
+
+    def test_patch_failed_task_reports_manual_failure(
+        self,
+        test_client: TestClient,
+        session: Session,
+        listener_manager: Callable[[object], None],
+        mocker: MockerFixture,
+    ) -> None:
+        received: list[tuple[str, TaskFailureKind | None, str | None]] = []
+
+        class Listener:
+            @hookimpl
+            def on_task_instance_failed(
+                self, task_instance: TaskInstance, failure_kind: TaskFailureKind | None, reason: str | None
+            ) -> None:
+                received.append((task_instance.task_id, failure_kind, reason))
+
+        self.create_task_instances(session=session)
+        listener_manager(Listener())
+        increments = mocker.spy(obj=stats._get_backend(), name="incr")
+
+        response = test_client.patch(url=self.ENDPOINT_URL, json={"new_state": "failed"})
+
+        assert response.status_code == 200, response.text
+        assert test_client.get(self.ENDPOINT_URL).json()["state"] == "failed"
+        assert received == [(self.TASK_ID, "manual", None)]
+        assert {"ti_failures", "operator_failures"}.isdisjoint(
+            call.args[0] for call in increments.call_args_list
+        )
 
     def test_patch_task_instance_listener_sees_note_when_note_and_state_both_patched(
         self, test_client, session, listener_manager

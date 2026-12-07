@@ -27,12 +27,47 @@ from urllib3.exceptions import HTTPError
 
 from airflow.providers.cncf.kubernetes.kubernetes_helper_functions import (
     KubernetesApiException,
+    KubernetesFailureReason,
     WaitRetryAfterOrExponential,
     _should_retry_api,
     create_unique_id,
+    get_pod_failure_cause,
 )
 
 pod_name_regex = r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+
+
+@pytest.mark.parametrize(
+    ("pod_reason", "disruption_reason", "expected_reason"),
+    [
+        pytest.param(
+            None,
+            "PreemptionByScheduler",
+            KubernetesFailureReason.PREEMPTION_BY_SCHEDULER,
+            id="disruption-condition",
+        ),
+        pytest.param(
+            "Terminated",
+            None,
+            KubernetesFailureReason.NODE_SHUTDOWN,
+            id="pod-status-reason",
+        ),
+    ],
+)
+def test_pod_failure_cause_returns_typed_reason(
+    pod_reason: str | None,
+    disruption_reason: str | None,
+    expected_reason: KubernetesFailureReason,
+) -> None:
+    is_infrastructure_failure: bool
+    reason: str | None
+    is_infrastructure_failure, reason = get_pod_failure_cause(
+        pod_reason=pod_reason,
+        disruption_reason=disruption_reason,
+        container_reason=None,
+    )
+    assert is_infrastructure_failure
+    assert reason is expected_reason
 
 
 class DummyRetryState:
