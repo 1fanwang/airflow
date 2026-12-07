@@ -29,6 +29,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
+from enum import StrEnum
 from functools import partial
 from typing import TYPE_CHECKING, TypeAlias
 
@@ -97,9 +98,13 @@ THROTTLING_EXCEPTIONS = ["ThrottlingException"]
 # ``max_run_task_attempts``, so a workload cannot stay pending for as long as the throttling lasts.
 MAX_THROTTLED_RUN_TASK_RETRIES = 5
 
-# https://docs.aws.amazon.com/AmazonECS/latest/developerguide/spot-interruption-errors.html
-# https://github.com/boto/botocore/blob/ece3056055b8891b9a3a57fee4017f37cca19907/botocore/data/ecs/2014-11-13/service-2.json#L12251-L12262
-_SPOT_INTERRUPTION_STOP_CODE = "SpotInterruption"
+
+class EcsFailureReason(StrEnum):
+    """Stable failure reasons exposed by the ECS executor."""
+
+    # https://docs.aws.amazon.com/AmazonECS/latest/developerguide/spot-interruption-errors.html
+    # https://github.com/boto/botocore/blob/ece3056055b8891b9a3a57fee4017f37cca19907/botocore/data/ecs/2014-11-13/service-2.json#L12251-L12262
+    SPOT_INTERRUPTION = "SpotInterruption"
 
 
 class AwsEcsExecutor(BaseExecutor):
@@ -464,9 +469,13 @@ class AwsEcsExecutor(BaseExecutor):
                 failure_count,
             )
             if _SUPPORTS_FAILURE_CAUSE and isinstance(task_key, (TaskInstanceUuid, TaskInstanceKey)):
+                failure_kind: TaskFailureKind | None = None
+                if stop_code == EcsFailureReason.SPOT_INTERRUPTION:
+                    failure_kind = TaskFailureKind.INFRA
+                    stop_code = EcsFailureReason.SPOT_INTERRUPTION
                 self.fail(
                     key=task_key,
-                    failure_kind=TaskFailureKind.INFRA if stop_code == _SPOT_INTERRUPTION_STOP_CODE else None,
+                    failure_kind=failure_kind,
                     reason=stop_code,
                 )
             else:

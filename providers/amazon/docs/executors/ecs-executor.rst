@@ -133,6 +133,10 @@ an ``infra`` failure. Other stop codes leave the failure kind unset. Failure lis
 values; the ``ti_failures`` and ``operator_failures`` metrics carry only the kind. Reporting a cause
 does not change retries.
 
+The provider exposes ``EcsFailureReason.SPOT_INTERRUPTION`` from
+``airflow.providers.amazon.aws.executors.ecs.ecs_executor`` as a ``StrEnum``. Its wire value remains
+``SpotInterruption``; unrecognized stop codes remain strings.
+
 .. _dockerfile_for_ecs_executor:
 
 .. include:: general.rst

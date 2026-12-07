@@ -26,6 +26,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, wait
+from enum import StrEnum
 from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest import mock
@@ -2591,12 +2592,21 @@ class TestFailureCause:
     )
     @pytest.mark.parametrize("native_key", [True, False])
     @pytest.mark.parametrize(
-        ("stop_code", "started", "failure_kind"),
+        ("stop_code", "started", "failure_kind", "reason_type"),
         [
-            pytest.param("SpotInterruption", True, "infra", id="spot-running"),
-            pytest.param("SpotInterruption", False, "infra", id="spot-before-start"),
-            pytest.param("EssentialContainerExited", True, None, id="container-exited"),
-            pytest.param("TaskFailedToStart", False, None, id="failed-to-start"),
+            pytest.param("SpotInterruption", True, "infra", StrEnum, id="spot-running"),
+            pytest.param("SpotInterruption", False, "infra", StrEnum, id="spot-before-start"),
+            pytest.param("EssentialContainerExited", True, None, str, id="container-exited"),
+            pytest.param("TaskFailedToStart", False, None, str, id="failed-to-start"),
+            pytest.param("UserInitiated", True, None, str, id="user-initiated"),
+            pytest.param("ServiceSchedulerInitiated", True, None, str, id="service-scheduler-initiated"),
+            pytest.param("TerminationNotice", True, None, str, id="termination-notice"),
+            pytest.param("InfrastructureHealth", True, None, str, id="infrastructure-health"),
+            pytest.param("FutureStopCode", True, None, str, id="unknown-code"),
+            pytest.param("spotinterruption", True, None, str, id="case-sensitive-code"),
+            pytest.param("", True, None, str, id="empty-code"),
+            pytest.param(None, True, None, str, id="missing-code-running"),
+            pytest.param(None, False, None, str, id="missing-code-before-start"),
         ],
     )
     def test_failure_reports_stop_code(
@@ -2605,9 +2615,10 @@ class TestFailureCause:
         task_identity_workloads: list[ExecuteTask],
         monkeypatch: pytest.MonkeyPatch,
         native_key: bool,
-        stop_code: str,
+        stop_code: str | None,
         started: bool,
         failure_kind: str | None,
+        reason_type: type[str],
     ) -> None:
         if not native_key:
             monkeypatch.setattr(AwsEcsExecutor, "supports_task_instance_uuid", False)
@@ -2622,19 +2633,27 @@ class TestFailureCause:
 
         assert mock_executor.get_event_buffer()[key][0] == TaskInstanceState.FAILED
         info = mock_executor.get_task_failure_info(key)
+        if stop_code is None:
+            assert info is None
+            return
         assert info is not None
         assert info[0] is (TaskFailureKind(failure_kind) if failure_kind else None)
         assert info[1] == stop_code
+        assert isinstance(info[1], reason_type)
+        assert json.loads(json.dumps({"reason": info[1]})) == {"reason": stop_code}
 
     @pytest.mark.skipif(
         not hasattr(BaseExecutor, "get_task_failure_info"), reason="Requires the task failure cause contract"
     )
-    def test_callback_failure_reports_no_cause(self, mock_executor: AwsEcsExecutor) -> None:
+    @pytest.mark.parametrize("stop_code", ["SpotInterruption", "FutureStopCode", None])
+    def test_callback_failure_reports_no_cause(
+        self, mock_executor: AwsEcsExecutor, stop_code: str | None
+    ) -> None:
         key = CallbackKey("12345678-1234-5678-1234-567812345678")
         mock_executor.max_run_task_attempts = "1"
         mock_executor.active_workers.add_task(mock_task(ARN1), key, None, _generate_mock_cmd(), {}, 1)
         mock_executor.ecs.describe_tasks.return_value = {
-            "tasks": [self._stopped_task(stop_code="SpotInterruption", started=True)],
+            "tasks": [self._stopped_task(stop_code=stop_code, started=True)],
             "failures": [],
         }
 
@@ -2643,8 +2662,12 @@ class TestFailureCause:
         assert mock_executor.get_event_buffer()[key][0] == CallbackState.FAILED
         assert mock_executor.get_task_failure_info(key) is None
 
+    @pytest.mark.parametrize("stop_code", ["SpotInterruption", "FutureStopCode", None])
     def test_core_without_cause_contract_gets_plain_fail(
-        self, mock_executor: AwsEcsExecutor, monkeypatch: pytest.MonkeyPatch
+        self,
+        mock_executor: AwsEcsExecutor,
+        monkeypatch: pytest.MonkeyPatch,
+        stop_code: str | None,
     ) -> None:
         failed: list[tuple[TaskInstanceKey, Any]] = []
 
@@ -2657,7 +2680,7 @@ class TestFailureCause:
         mock_executor.max_run_task_attempts = "1"
         mock_executor.active_workers.add_task(mock_task(ARN1), key, "default", _generate_mock_cmd(), {}, 1)
         mock_executor.ecs.describe_tasks.return_value = {
-            "tasks": [self._stopped_task(stop_code="SpotInterruption", started=True)],
+            "tasks": [self._stopped_task(stop_code=stop_code, started=True)],
             "failures": [],
         }
 
