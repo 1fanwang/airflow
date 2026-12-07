@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import secrets
 import string
+from enum import StrEnum
 from functools import cache
 from typing import TYPE_CHECKING
 
@@ -43,6 +44,19 @@ log = logging.getLogger(__name__)
 alphanum_lower = string.ascii_lowercase + string.digits
 
 POD_NAME_MAX_LENGTH = 63  # Matches Linux kernel's HOST_NAME_MAX default value minus 1.
+
+
+class KubernetesFailureReason(StrEnum):
+    """Stable tokens for confirmed Kubernetes infrastructure disruptions."""
+
+    # The Kubernetes Python client does not export these backend values:
+    # https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/staging/src/k8s.io/api/core/v1/types.go#L3751-L3792
+    # https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/pkg/kubelet/nodeshutdown/nodeshutdown_manager.go#L88
+    PREEMPTION_BY_SCHEDULER = "PreemptionByScheduler"
+    TERMINATION_BY_KUBELET = "TerminationByKubelet"
+    DELETION_BY_TAINT_MANAGER = "DeletionByTaintManager"
+    DELETION_BY_POD_GC = "DeletionByPodGC"
+    NODE_SHUTDOWN = "Terminated"
 
 
 class PodLaunchFailedException(AirflowException):

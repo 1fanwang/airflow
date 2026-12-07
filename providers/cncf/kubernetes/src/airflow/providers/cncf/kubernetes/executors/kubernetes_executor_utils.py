@@ -50,6 +50,7 @@ from airflow.providers.cncf.kubernetes.kube_client import (
     _get_executor_kube_client,
 )
 from airflow.providers.cncf.kubernetes.kubernetes_helper_functions import (
+    KubernetesFailureReason,
     annotations_for_logging_task_metadata,
     annotations_to_key,
     create_unique_id,
@@ -460,12 +461,12 @@ def collect_pod_failure_details(pod: k8s.V1Pod, logger) -> FailureDetails | None
 # https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/staging/src/k8s.io/api/core/v1/types.go#L3786-L3792
 # https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/pkg/controller/tainteviction/taint_eviction.go#L135-L141
 # https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/pkg/controller/podgc/gc_controller.go#L253-L259
-_DISRUPTION_TARGET_REASONS: frozenset[str] = frozenset(
+_DISRUPTION_TARGET_REASONS: frozenset[KubernetesFailureReason] = frozenset(
     {
-        "PreemptionByScheduler",
-        "TerminationByKubelet",
-        "DeletionByTaintManager",
-        "DeletionByPodGC",
+        KubernetesFailureReason.PREEMPTION_BY_SCHEDULER,
+        KubernetesFailureReason.TERMINATION_BY_KUBELET,
+        KubernetesFailureReason.DELETION_BY_TAINT_MANAGER,
+        KubernetesFailureReason.DELETION_BY_POD_GC,
     }
 )
 
@@ -473,7 +474,7 @@ _DISRUPTION_TARGET_REASONS: frozenset[str] = frozenset(
 # https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/
 # https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/pkg/kubelet/nodeshutdown/nodeshutdown_manager.go#L159-L165
 # https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/pkg/kubelet/nodeshutdown/nodeshutdown_manager.go#L88
-_INFRA_POD_REASONS: frozenset[str] = frozenset({"Terminated"})
+_INFRA_POD_REASONS: frozenset[KubernetesFailureReason] = frozenset({KubernetesFailureReason.NODE_SHUTDOWN})
 
 
 def _get_disruption_target_reason(pod_status: k8s.V1PodStatus) -> str | None:
@@ -498,12 +499,12 @@ def classify_pod_failure(
     # Node-pressure evictions also use TerminationByKubelet but often remove the pod causing the pressure:
     # https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/pkg/kubelet/eviction/eviction_manager.go#L439-L447
     # https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/pkg/kubelet/eviction/helpers.go#L43-L44
-    if disruption_reason == "TerminationByKubelet" and pod_reason == "Evicted":
+    if disruption_reason == KubernetesFailureReason.TERMINATION_BY_KUBELET and pod_reason == "Evicted":
         return None, pod_reason
-    if disruption_reason in _DISRUPTION_TARGET_REASONS:
-        return TaskFailureKind.INFRA, disruption_reason
-    if pod_reason in _INFRA_POD_REASONS:
-        return TaskFailureKind.INFRA, pod_reason
+    if disruption_reason is not None and disruption_reason in _DISRUPTION_TARGET_REASONS:
+        return TaskFailureKind.INFRA, KubernetesFailureReason(disruption_reason)
+    if pod_reason is not None and pod_reason in _INFRA_POD_REASONS:
+        return TaskFailureKind.INFRA, KubernetesFailureReason(pod_reason)
     reason = disruption_reason or pod_reason or failure_details.get("container_reason")
     return (None, reason) if reason else None
 
