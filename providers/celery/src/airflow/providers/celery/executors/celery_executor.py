@@ -31,6 +31,7 @@ import operator
 import time
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from enum import StrEnum
 from multiprocessing import cpu_count
 from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
 
@@ -60,7 +61,15 @@ log = logging.getLogger(__name__)
 
 
 CELERY_SEND_ERR_MSG_HEADER = "Error sending Celery workload"
-WORKER_LOST_REASON: str = "WorkerLost"
+
+
+class CeleryFailureReason(StrEnum):
+    """Stable failure reason tokens reported by CeleryExecutor."""
+
+    WORKER_LOST = "WorkerLost"
+
+
+WORKER_LOST_REASON: str = CeleryFailureReason.WORKER_LOST.value
 
 
 if TYPE_CHECKING:
@@ -316,7 +325,7 @@ class CeleryExecutor(BaseExecutor):
                     and isinstance(key, (TaskInstanceUuid, TaskInstanceKey))
                 ):
                     # AIP-97: worker loss alone does not establish an infrastructure cause.
-                    self.fail(key=key, info=info, reason=WORKER_LOST_REASON)
+                    self.fail(key=key, info=info, reason=CeleryFailureReason.WORKER_LOST)
                     return
                 self.fail(key, info)
             elif state in (celery_states.STARTED, celery_states.PENDING, celery_states.RETRY):

@@ -387,4 +387,7 @@ When a worker child process exits while it runs a task, for example after ``SIGK
 the Airflow version supports executor failure reasons, CeleryExecutor reports such a failure with the
 reason ``WorkerLost`` and no failure category, because a lost worker does not establish an
 infrastructure cause. Failure listeners and scheduler logs receive the reason; retries are unchanged.
+Provider authors and listeners can import
+:class:`~airflow.providers.celery.executors.celery_executor.CeleryFailureReason` and compare against
+``CeleryFailureReason.WORKER_LOST``, which keeps the string value ``WorkerLost``.
 See :doc:`apache-airflow:administration-and-deployment/listeners`.

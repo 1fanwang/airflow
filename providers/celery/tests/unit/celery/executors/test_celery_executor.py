@@ -1991,9 +1991,14 @@ def test_celery_task_and_callback_results_keep_distinct_states(identity_executor
     assert not executor.workloads
 
 
-@pytest.fixture
-def result_backend_executor(mocker: MockerFixture, tmp_path: Path) -> Generator[CeleryExecutor, None, None]:
-    app = Celery("result-backend-test", broker="memory://", backend=f"db+sqlite:///{tmp_path / 'results.db'}")
+@pytest.fixture(params=["database", "key-value"])
+def result_backend_executor(
+    mocker: MockerFixture, tmp_path: Path, request: pytest.FixtureRequest
+) -> Generator[CeleryExecutor, None, None]:
+    backend: str = (
+        f"db+sqlite:///{tmp_path / 'results.db'}" if request.param == "database" else f"file://{tmp_path}"
+    )
+    app = Celery("result-backend-test", broker="memory://", backend=backend)
     mocker.patch.object(celery_executor_utils, "create_celery_app", autospec=True, return_value=app)
     executor = CeleryExecutor()
     yield executor
@@ -2030,7 +2035,10 @@ def test_worker_lost_reports_reason_without_failure_kind(
 
     state, info = executor.event_buffer[key]
     assert (state, type(info)) == (TaskInstanceState.FAILED, WorkerLostError)
-    assert executor.get_task_failure_info(key) == (None, "WorkerLost")
+    failure_kind, reason = executor.get_task_failure_info(key)
+    assert (failure_kind, reason) == (None, "WorkerLost")
+    assert isinstance(reason, celery_executor.CeleryFailureReason)
+    assert str(reason) == "WorkerLost"
 
 
 @pytest.mark.skipif(
