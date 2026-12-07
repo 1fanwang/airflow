@@ -37,6 +37,8 @@ from airflow.providers.cncf.kubernetes.version_compat import AIRFLOW_V_3_4_PLUS
 from airflow.providers.common.compat.sdk import AirflowException, conf
 
 if TYPE_CHECKING:
+    from kubernetes.client import models as k8s
+
     from airflow.models.taskinstancekey import TaskInstanceKey
 
 log = logging.getLogger(__name__)
@@ -57,6 +59,48 @@ class KubernetesFailureReason(StrEnum):
     DELETION_BY_TAINT_MANAGER = "DeletionByTaintManager"
     DELETION_BY_POD_GC = "DeletionByPodGC"
     NODE_SHUTDOWN = "Terminated"
+
+
+# Only these documented DisruptionTarget reasons establish infrastructure failure:
+# https://kubernetes.io/docs/concepts/workloads/pods/disruptions/#pod-disruption-conditions
+# https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/pkg/controller/tainteviction/taint_eviction.go#L135-L141
+# https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/pkg/controller/podgc/gc_controller.go#L253-L259
+_DISRUPTION_TARGET_REASONS: frozenset[KubernetesFailureReason] = frozenset(
+    {
+        KubernetesFailureReason.PREEMPTION_BY_SCHEDULER,
+        KubernetesFailureReason.TERMINATION_BY_KUBELET,
+        KubernetesFailureReason.DELETION_BY_TAINT_MANAGER,
+        KubernetesFailureReason.DELETION_BY_POD_GC,
+    }
+)
+
+
+def get_disruption_target_reason(pod_status: k8s.V1PodStatus) -> str | None:
+    for condition in getattr(pod_status, "conditions", None) or []:
+        if condition.type == "DisruptionTarget" and condition.status == "True":
+            return condition.reason
+    return None
+
+
+def get_pod_failure_cause(
+    *,
+    pod_reason: str | None,
+    disruption_reason: str | None,
+    container_reason: str | None,
+) -> tuple[bool, str | None]:
+    """Return whether a documented disruption is confirmed, with its diagnostic reason."""
+    # Node-pressure evictions can remove the pod causing the pressure:
+    # https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/pkg/kubelet/eviction/eviction_manager.go#L439-L447
+    # https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/pkg/kubelet/eviction/helpers.go#L43-L44
+    if disruption_reason == KubernetesFailureReason.TERMINATION_BY_KUBELET and pod_reason == "Evicted":
+        return False, pod_reason
+    if disruption_reason is not None and disruption_reason in _DISRUPTION_TARGET_REASONS:
+        return True, KubernetesFailureReason(disruption_reason)
+    # Kubelets without disruption conditions report graceful shutdown in pod.status.reason:
+    # https://github.com/kubernetes/kubernetes/blob/e81f39c0e03ce8ed8e2660c9147b391edd9e262b/pkg/kubelet/nodeshutdown/nodeshutdown_manager.go#L159-L165
+    if pod_reason == KubernetesFailureReason.NODE_SHUTDOWN:
+        return True, KubernetesFailureReason.NODE_SHUTDOWN
+    return False, disruption_reason or pod_reason or container_reason
 
 
 class PodLaunchFailedException(AirflowException):

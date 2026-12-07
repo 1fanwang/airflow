@@ -65,6 +65,8 @@ from airflow.providers.cncf.kubernetes.kubernetes_helper_functions import (
     add_unique_suffix,
     create_unique_id,
     generic_api_retry,
+    get_disruption_target_reason,
+    get_pod_failure_cause,
 )
 from airflow.providers.cncf.kubernetes.pod_generator import PodGenerator
 from airflow.providers.cncf.kubernetes.triggers.pod import ContainerState, KubernetesPodTrigger
@@ -74,6 +76,7 @@ from airflow.providers.cncf.kubernetes.utils.container import (
     container_is_running,
     container_is_succeeded,
     container_is_wait,
+    get_container_status,
     get_container_termination_message,
 )
 from airflow.providers.cncf.kubernetes.utils.pod_manager import (
@@ -90,7 +93,7 @@ from airflow.providers.cncf.kubernetes.version_compat import AIRFLOW_V_3_1_PLUS,
 from airflow.providers.common.compat.sdk import XCOM_RETURN_KEY, AirflowSkipException, Stats, conf
 
 if AIRFLOW_V_3_1_PLUS:
-    from airflow.sdk import BaseHook, BaseOperator
+    from airflow.sdk import BaseHook, BaseOperator, exceptions
 else:
     from airflow.hooks.base import BaseHook  # type: ignore[attr-defined, no-redef]
     from airflow.models import BaseOperator
@@ -1283,7 +1286,9 @@ class KubernetesPodOperator(BaseOperator):
                     message = event.get("stack_trace", event["message"])
                     if self.do_xcom_push:
                         self._push_xcom_with_fan_out(context["ti"], xcom_sidecar_output)
-                    raise AirflowException(message)
+                    error = AirflowException(message)
+                    self._set_pod_failure_cause(error=error, pod=self.pod)
+                    raise error
         finally:
             self._clean(event=event, context=context, result=xcom_sidecar_output)
 
@@ -1457,7 +1462,7 @@ class KubernetesPodOperator(BaseOperator):
 
         if failed:
             error_message = get_container_termination_message(remote_pod, self.base_container_name)
-            raise AirflowException(
+            error = AirflowException(
                 "\n".join(
                     filter(
                         None,
@@ -1469,6 +1474,26 @@ class KubernetesPodOperator(BaseOperator):
                     )
                 )
             )
+            self._set_pod_failure_cause(error=error, pod=remote_pod)
+            raise error
+
+    def _set_pod_failure_cause(self, error: AirflowException, pod: k8s.V1Pod) -> None:
+        # Older SDKs do not consume operator failure metadata.
+        if not AIRFLOW_V_3_1_PLUS or not hasattr(exceptions, "TaskFailureKind") or not pod.status:
+            return
+        container_status = get_container_status(pod=pod, container_name=self.base_container_name)
+        is_infrastructure_failure: bool
+        reason: str | None
+        is_infrastructure_failure, reason = get_pod_failure_cause(
+            pod_reason=pod.status.reason,
+            disruption_reason=get_disruption_target_reason(pod_status=pod.status),
+            container_reason=container_status.state.terminated.reason
+            if container_status and container_status.state and container_status.state.terminated
+            else None,
+        )
+        if reason is not None:
+            error.failure_kind = exceptions.TaskFailureKind.INFRA if is_infrastructure_failure else None
+            error.failure_reason = reason
 
     def _read_pod_events(self, pod, *, reraise=True) -> None:
         """Will fetch and emit events from pod."""

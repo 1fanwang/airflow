@@ -22,7 +22,8 @@ import json
 import logging
 import re
 from contextlib import contextmanager, nullcontext
-from typing import TYPE_CHECKING
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Literal
 from unittest import mock
 from unittest.mock import MagicMock, mock_open, patch
 
@@ -36,6 +37,7 @@ from kubernetes.client.exceptions import ApiException
 from airflow.exceptions import AirflowProviderDeprecationWarning
 from airflow.models import DAG, DagModel, DagRun, TaskInstance
 from airflow.providers.cncf.kubernetes import pod_generator
+from airflow.providers.cncf.kubernetes.kubernetes_helper_functions import KubernetesFailureReason
 from airflow.providers.cncf.kubernetes.operators.pod import (
     POD_IDENTIFIER_STATE_KEY,
     KubernetesPodOperator,
@@ -3919,6 +3921,111 @@ class TestKubernetesPodOperatorAsync:
         with pytest.raises(AirflowException, match=expect_match):
             k.cleanup(pod, pod)
 
+    @pytest.mark.skipif(
+        not hasattr(AirflowException, "failure_kind"),
+        reason="Operator failure metadata requires the AIP-97 Task SDK",
+    )
+    @pytest.mark.parametrize("execution_path", ["cleanup", "trigger", "trigger-pod-gone"])
+    @pytest.mark.parametrize(
+        ("pod_reason", "disruption_reason", "container_reason", "expected_kind", "expected_reason"),
+        [
+            pytest.param(
+                None,
+                "PreemptionByScheduler",
+                None,
+                "infra",
+                "PreemptionByScheduler",
+                id="confirmed-preemption",
+            ),
+            pytest.param(
+                "Evicted",
+                "TerminationByKubelet",
+                None,
+                None,
+                "Evicted",
+                id="node-pressure-is-unknown",
+            ),
+            pytest.param(None, None, "OOMKilled", None, "OOMKilled", id="oom-is-unknown"),
+            pytest.param(None, None, None, None, None, id="no-observed-cause"),
+        ],
+    )
+    def test_failure_retains_observed_workload_cause(
+        self,
+        execution_path: Literal["cleanup", "trigger", "trigger-pod-gone"],
+        pod_reason: str | None,
+        disruption_reason: str | None,
+        container_reason: str | None,
+        expected_kind: str | None,
+        expected_reason: str | None,
+    ) -> None:
+        pod = V1Pod(
+            metadata=k8s.V1ObjectMeta(name=TEST_NAME, namespace=TEST_NAMESPACE),
+            spec=k8s.V1PodSpec(containers=[k8s.V1Container(name="base", image=TEST_IMAGE)]),
+            status=V1PodStatus(
+                phase=PodPhase.FAILED,
+                reason=pod_reason,
+                conditions=[
+                    k8s.V1PodCondition(type="DisruptionTarget", status="True", reason=disruption_reason)
+                ]
+                if disruption_reason
+                else [],
+                container_statuses=[
+                    k8s.V1ContainerStatus(
+                        name="base",
+                        image=TEST_IMAGE,
+                        image_id="test-image-id",
+                        ready=False,
+                        restart_count=0,
+                        state=k8s.V1ContainerState(
+                            terminated=k8s.V1ContainerStateTerminated(
+                                exit_code=137,
+                                reason=container_reason,
+                            )
+                        ),
+                    )
+                ],
+            ),
+        )
+        operator = KubernetesPodOperator(
+            task_id="test_task",
+            get_logs=False,
+            log_events_on_failure=False,
+            log_pod_spec_on_failure=False,
+            on_finish_action="keep_pod",
+            deferrable=execution_path != "cleanup",
+        )
+        self.await_pod_get.return_value = pod
+        if execution_path == "trigger-pod-gone":
+            self.await_pod_mock.side_effect = ApiException(status=HTTPStatus.NOT_FOUND)
+        else:
+            self.await_pod_mock.return_value = pod
+
+        if execution_path == "cleanup":
+            with pytest.raises(AirflowException) as raised:
+                operator.cleanup(pod=pod, remote_pod=pod)
+        else:
+            with pytest.raises(AirflowException) as raised:
+                operator.trigger_reentry(
+                    context={},
+                    event={
+                        "status": "failed",
+                        "message": "original trigger failure",
+                        "name": TEST_NAME,
+                        "namespace": TEST_NAMESPACE,
+                    },
+                )
+
+        assert type(raised.value) is AirflowException
+        assert str(raised.value) == (
+            "original trigger failure"
+            if execution_path == "trigger-pod-gone"
+            else f"Pod {TEST_NAME} returned a failure."
+        )
+        assert raised.value.failure_kind == expected_kind
+        assert raised.value.failure_reason == expected_reason
+        if expected_kind is not None:
+            assert isinstance(raised.value.failure_reason, KubernetesFailureReason)
+
     @patch(KUB_OP_PATH.format("_write_logs"))
     @patch("airflow.providers.cncf.kubernetes.operators.pod.KubernetesPodOperator.cleanup")
     @patch("airflow.providers.cncf.kubernetes.operators.pod.KubernetesPodOperator.find_pod")
@@ -4373,14 +4480,16 @@ class TestKubernetesPodOperatorAsync:
 
     @patch(POD_MANAGER_CLASS)
     @patch(HOOK_CLASS)
-    def test_async_trigger_reentry_raises_pod_not_found_on_failure(self, mocked_hook, mock_manager):
+    def test_async_trigger_reentry_raises_pod_not_found_on_failure(
+        self, mocked_hook: MagicMock, mock_manager: MagicMock
+    ) -> None:
         """Pod GC'd before reentry on a failed event surfaces as PodNotFoundException."""
         mocked_hook.return_value.get_pod.side_effect = ApiException(status=404, reason="Not Found")
         k = KubernetesPodOperator(task_id="task", deferrable=True)
         context = create_context(k)
         context["ti"] = MagicMock()
 
-        with pytest.raises(PodNotFoundException):
+        with pytest.raises(PodNotFoundException) as raised:
             k.trigger_reentry(
                 context=context,
                 event={
@@ -4390,6 +4499,8 @@ class TestKubernetesPodOperatorAsync:
                     "namespace": TEST_NAMESPACE,
                 },
             )
+        assert getattr(raised.value, "failure_kind", None) is None
+        assert getattr(raised.value, "failure_reason", None) is None
 
     @patch(POD_MANAGER_CLASS)
     @patch(HOOK_CLASS)
