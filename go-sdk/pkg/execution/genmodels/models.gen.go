@@ -1566,6 +1566,9 @@ type RetryTask struct {
 	// EndDate corresponds to the JSON schema field "end_date".
 	EndDate Time `msgpack:"end_date"`
 
+	// FailureKind corresponds to the JSON schema field "failure_kind".
+	FailureKind interface{} `msgpack:"failure_kind,omitempty"`
+
 	// RenderedMapIndex corresponds to the JSON schema field "rendered_map_index".
 	RenderedMapIndex interface{} `msgpack:"rendered_map_index,omitempty"`
 
@@ -1704,68 +1707,80 @@ type SkipDownstreamTasks struct {
 	Type string `msgpack:"type,omitempty"`
 }
 
-type StartupDetails struct {
-	// BundleInfo corresponds to the JSON schema field "bundle_info".
-	BundleInfo BundleInfo `msgpack:"bundle_info"`
+type TaskIds []string
 
-	// DagRelPath corresponds to the JSON schema field "dag_rel_path".
-	DagRelPath string `msgpack:"dag_rel_path"`
+const TaskInstanceStateAwaitingInput TaskInstanceState = "awaiting_input"
+const TaskInstanceStateDeferred TaskInstanceState = "deferred"
+const TaskInstanceStateSkipped TaskInstanceState = "skipped"
+const TaskInstanceStateUpstreamFailed TaskInstanceState = "upstream_failed"
 
-	// SentryIntegration corresponds to the JSON schema field "sentry_integration".
-	SentryIntegration string `msgpack:"sentry_integration"`
+const TaskInstanceStateUpForReschedule TaskInstanceState = "up_for_reschedule"
+const TaskInstanceStateUpForRetry TaskInstanceState = "up_for_retry"
+const TaskInstanceStateFailed TaskInstanceState = "failed"
+const TaskInstanceStateRestarting TaskInstanceState = "restarting"
+const TaskInstanceStateSuccess TaskInstanceState = "success"
+const TaskInstanceStateRunning TaskInstanceState = "running"
+const TaskInstanceStateQueued TaskInstanceState = "queued"
+const TaskInstanceStateScheduled TaskInstanceState = "scheduled"
+const TaskInstanceStateRemoved TaskInstanceState = "removed"
 
-	// StartDate corresponds to the JSON schema field "start_date".
-	StartDate Time `msgpack:"start_date"`
-
-	// TI corresponds to the JSON schema field "ti".
-	TI TaskInstance `msgpack:"ti"`
-
-	// TIContext corresponds to the JSON schema field "ti_context".
-	TIContext TIRunContext `msgpack:"ti_context"`
-
-	// Type corresponds to the JSON schema field "type".
-	Type string `msgpack:"type,omitempty"`
-}
+type TaskInstanceState string
 
 type States []string
 
-// Update a task's state to success. Includes task_outlets and outlet_events for
-// registering asset events.
-type SucceedTask struct {
-	// EndDate corresponds to the JSON schema field "end_date".
-	EndDate Time `msgpack:"end_date"`
+type VersionData map[string]interface{}
 
-	// ExternalClearTarget corresponds to the JSON schema field
-	// "external_clear_target".
-	ExternalClearTarget *ExternalClearTargetPayload `msgpack:"external_clear_target,omitempty"`
+type TaskFailureKind string
 
-	// LoopDecision corresponds to the JSON schema field "loop_decision".
-	LoopDecision *LoopDecisionPayload `msgpack:"loop_decision,omitempty"`
+const TaskFailureKindInfra TaskFailureKind = "infra"
+const TaskFailureKindApplication TaskFailureKind = "application"
+const TaskFailureKindTimeout TaskFailureKind = "timeout"
+const TaskFailureKindManual TaskFailureKind = "manual"
 
-	// OutletEvents corresponds to the JSON schema field "outlet_events".
-	OutletEvents *OutletEvents `msgpack:"outlet_events,omitempty"`
+// Schema for TaskInstance model with minimal required fields needed for Runtime.
+type TaskInstance struct {
+	// ContextCarrier corresponds to the JSON schema field "context_carrier".
+	ContextCarrier *ContextCarrier `msgpack:"context_carrier,omitempty"`
 
-	// RenderedMapIndex corresponds to the JSON schema field "rendered_map_index".
-	RenderedMapIndex interface{} `msgpack:"rendered_map_index,omitempty"`
+	// DagID corresponds to the JSON schema field "dag_id".
+	DagID string `msgpack:"dag_id"`
 
-	// State corresponds to the JSON schema field "state".
-	State string `msgpack:"state,omitempty"`
+	// DagVersionID corresponds to the JSON schema field "dag_version_id".
+	DagVersionID string `msgpack:"dag_version_id"`
 
-	// TaskOutlets corresponds to the JSON schema field "task_outlets".
-	TaskOutlets *TaskOutlets `msgpack:"task_outlets,omitempty"`
+	// Hostname corresponds to the JSON schema field "hostname".
+	Hostname interface{} `msgpack:"hostname,omitempty"`
 
-	// Type corresponds to the JSON schema field "type".
-	Type string `msgpack:"type,omitempty"`
+	// ID corresponds to the JSON schema field "id".
+	ID string `msgpack:"id"`
+
+	// MapIndex corresponds to the JSON schema field "map_index".
+	MapIndex *int `msgpack:"map_index,omitempty"`
+
+	// Queue corresponds to the JSON schema field "queue".
+	Queue string `msgpack:"queue,omitempty"`
+
+	// RegionID corresponds to the JSON schema field "region_id".
+	RegionID *string `msgpack:"region_id,omitempty"`
+
+	// RegionIndex corresponds to the JSON schema field "region_index".
+	RegionIndex *int `msgpack:"region_index,omitempty"`
+
+	// RunID corresponds to the JSON schema field "run_id".
+	RunID string `msgpack:"run_id"`
+
+	// TaskID corresponds to the JSON schema field "task_id".
+	TaskID string `msgpack:"task_id"`
+
+	// TryNumber corresponds to the JSON schema field "try_number".
+	TryNumber int `msgpack:"try_number"`
 }
 
-// Response containing count of Task Instances matching certain filters.
-type TICount struct {
-	// Count corresponds to the JSON schema field "count".
-	Count int `msgpack:"count"`
+type Warnings []interface{}
 
-	// Type corresponds to the JSON schema field "type".
-	Type string `msgpack:"type,omitempty"`
-}
+type TriggerKwargs map[string]interface{}
+
+type TaskArgBinding interface{}
 
 // Response schema for TaskInstance run context.
 type TIRunContext struct {
@@ -1823,7 +1838,79 @@ type TIRunContext struct {
 	XcomKeysToClear []string `msgpack:"xcom_keys_to_clear,omitempty"`
 }
 
-type TaskArgBinding interface{}
+type StartupDetails struct {
+	// BundleInfo corresponds to the JSON schema field "bundle_info".
+	BundleInfo BundleInfo `msgpack:"bundle_info"`
+
+	// DagRelPath corresponds to the JSON schema field "dag_rel_path".
+	DagRelPath string `msgpack:"dag_rel_path"`
+
+	// SentryIntegration corresponds to the JSON schema field "sentry_integration".
+	SentryIntegration string `msgpack:"sentry_integration"`
+
+	// StartDate corresponds to the JSON schema field "start_date".
+	StartDate Time `msgpack:"start_date"`
+
+	// TI corresponds to the JSON schema field "ti".
+	TI TaskInstance `msgpack:"ti"`
+
+	// TIContext corresponds to the JSON schema field "ti_context".
+	TIContext TIRunContext `msgpack:"ti_context"`
+
+	// Type corresponds to the JSON schema field "type".
+	Type string `msgpack:"type,omitempty"`
+}
+
+// Variable schema for responses with fields that are needed for Runtime.
+type VariableResponse struct {
+	// Key corresponds to the JSON schema field "key".
+	Key string `msgpack:"key"`
+
+	// Value corresponds to the JSON schema field "value".
+	Value string `msgpack:"value"`
+}
+
+type TaskOutlets []AssetProfile
+
+// Update a task's state to success. Includes task_outlets and outlet_events for
+// registering asset events.
+type SucceedTask struct {
+	// EndDate corresponds to the JSON schema field "end_date".
+	EndDate Time `msgpack:"end_date"`
+
+	// ExternalClearTarget corresponds to the JSON schema field
+	// "external_clear_target".
+	ExternalClearTarget *ExternalClearTargetPayload `msgpack:"external_clear_target,omitempty"`
+
+	// LoopDecision corresponds to the JSON schema field "loop_decision".
+	LoopDecision *LoopDecisionPayload `msgpack:"loop_decision,omitempty"`
+
+	// OutletEvents corresponds to the JSON schema field "outlet_events".
+	OutletEvents *OutletEvents `msgpack:"outlet_events,omitempty"`
+
+	// RenderedMapIndex corresponds to the JSON schema field "rendered_map_index".
+	RenderedMapIndex interface{} `msgpack:"rendered_map_index,omitempty"`
+
+	// State corresponds to the JSON schema field "state".
+	State string `msgpack:"state,omitempty"`
+
+	// TaskOutlets corresponds to the JSON schema field "task_outlets".
+	TaskOutlets *TaskOutlets `msgpack:"task_outlets,omitempty"`
+
+	// Type corresponds to the JSON schema field "type".
+	Type string `msgpack:"type,omitempty"`
+}
+
+// Response containing count of Task Instances matching certain filters.
+type TICount struct {
+	// Count corresponds to the JSON schema field "count".
+	Count int `msgpack:"count"`
+
+	// Type corresponds to the JSON schema field "type".
+	Type string `msgpack:"type,omitempty"`
+}
+
+type TaskBreadcrumbsResultBreadcrumbsElem map[string]interface{}
 
 type TaskBreadcrumbsResult struct {
 	// Breadcrumbs corresponds to the JSON schema field "breadcrumbs".
@@ -1832,8 +1919,6 @@ type TaskBreadcrumbsResult struct {
 	// Type corresponds to the JSON schema field "type".
 	Type string `msgpack:"type,omitempty"`
 }
-
-type TaskBreadcrumbsResultBreadcrumbsElem map[string]interface{}
 
 // Task callback status information.
 //
@@ -1870,65 +1955,6 @@ type TaskCallbackRequest struct {
 	VersionData *VersionData `msgpack:"version_data,omitempty"`
 }
 
-type TaskIds []string
-
-// Schema for TaskInstance model with minimal required fields needed for Runtime.
-type TaskInstance struct {
-	// ContextCarrier corresponds to the JSON schema field "context_carrier".
-	ContextCarrier *ContextCarrier `msgpack:"context_carrier,omitempty"`
-
-	// DagID corresponds to the JSON schema field "dag_id".
-	DagID string `msgpack:"dag_id"`
-
-	// DagVersionID corresponds to the JSON schema field "dag_version_id".
-	DagVersionID string `msgpack:"dag_version_id"`
-
-	// Hostname corresponds to the JSON schema field "hostname".
-	Hostname interface{} `msgpack:"hostname,omitempty"`
-
-	// ID corresponds to the JSON schema field "id".
-	ID string `msgpack:"id"`
-
-	// MapIndex corresponds to the JSON schema field "map_index".
-	MapIndex *int `msgpack:"map_index,omitempty"`
-
-	// Queue corresponds to the JSON schema field "queue".
-	Queue string `msgpack:"queue,omitempty"`
-
-	// RegionID corresponds to the JSON schema field "region_id".
-	RegionID *string `msgpack:"region_id,omitempty"`
-
-	// RegionIndex corresponds to the JSON schema field "region_index".
-	RegionIndex *int `msgpack:"region_index,omitempty"`
-
-	// RunID corresponds to the JSON schema field "run_id".
-	RunID string `msgpack:"run_id"`
-
-	// TaskID corresponds to the JSON schema field "task_id".
-	TaskID string `msgpack:"task_id"`
-
-	// TryNumber corresponds to the JSON schema field "try_number".
-	TryNumber int `msgpack:"try_number"`
-}
-
-type TaskInstanceState string
-
-const TaskInstanceStateAwaitingInput TaskInstanceState = "awaiting_input"
-const TaskInstanceStateDeferred TaskInstanceState = "deferred"
-const TaskInstanceStateFailed TaskInstanceState = "failed"
-const TaskInstanceStateQueued TaskInstanceState = "queued"
-const TaskInstanceStateRemoved TaskInstanceState = "removed"
-const TaskInstanceStateRestarting TaskInstanceState = "restarting"
-const TaskInstanceStateRunning TaskInstanceState = "running"
-const TaskInstanceStateScheduled TaskInstanceState = "scheduled"
-const TaskInstanceStateSkipped TaskInstanceState = "skipped"
-const TaskInstanceStateSuccess TaskInstanceState = "success"
-const TaskInstanceStateUpForReschedule TaskInstanceState = "up_for_reschedule"
-const TaskInstanceStateUpForRetry TaskInstanceState = "up_for_retry"
-const TaskInstanceStateUpstreamFailed TaskInstanceState = "upstream_failed"
-
-type TaskOutlets []AssetProfile
-
 // Response containing the first reschedule date for a task instance.
 type TaskRescheduleStartDate struct {
 	// StartDate corresponds to the JSON schema field "start_date".
@@ -1937,6 +1963,12 @@ type TaskRescheduleStartDate struct {
 	// Type corresponds to the JSON schema field "type".
 	Type string `msgpack:"type,omitempty"`
 }
+
+type TaskStateState string
+
+const TaskStateStateFailed TaskStateState = "failed"
+const TaskStateStateSkipped TaskStateState = "skipped"
+const TaskStateStateRemoved TaskStateState = "removed"
 
 // Update a task's state.
 //
@@ -1947,6 +1979,9 @@ type TaskRescheduleStartDate struct {
 type TaskState struct {
 	// EndDate corresponds to the JSON schema field "end_date".
 	EndDate *Time `msgpack:"end_date,omitempty"`
+
+	// FailureKind corresponds to the JSON schema field "failure_kind".
+	FailureKind interface{} `msgpack:"failure_kind,omitempty"`
 
 	// LoopDecision corresponds to the JSON schema field "loop_decision".
 	LoopDecision *LoopDecisionPayload `msgpack:"loop_decision,omitempty"`
@@ -1964,12 +1999,6 @@ type TaskState struct {
 	Type string `msgpack:"type,omitempty"`
 }
 
-type TaskStateState string
-
-const TaskStateStateFailed TaskStateState = "failed"
-const TaskStateStateRemoved TaskStateState = "removed"
-const TaskStateStateSkipped TaskStateState = "skipped"
-
 // Response to GetTaskStateStore; wraps the generated API response for supervisor
 // to worker comms.
 type TaskStateStoreResult struct {
@@ -1980,19 +2009,6 @@ type TaskStateStoreResult struct {
 	Value interface{} `msgpack:"value"`
 }
 
-// Variable schema for responses with fields that are needed for Runtime.
-type VariableResponse struct {
-	// Key corresponds to the JSON schema field "key".
-	Key string `msgpack:"key"`
-
-	// Value corresponds to the JSON schema field "value".
-	Value string `msgpack:"value"`
-}
-
-type TriggerKwargs map[string]interface{}
-
-type Warnings []interface{}
-
 type TaskStates map[string]interface{}
 
 type TaskStatesResult struct {
@@ -2002,8 +2018,6 @@ type TaskStatesResult struct {
 	// Type corresponds to the JSON schema field "type".
 	Type string `msgpack:"type,omitempty"`
 }
-
-type VersionData map[string]interface{}
 
 type TriggerDagRun struct {
 	// Conf corresponds to the JSON schema field "conf".

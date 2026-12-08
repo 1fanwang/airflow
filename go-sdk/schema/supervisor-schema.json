@@ -3856,6 +3856,17 @@
           "default": null,
           "title": "Retry Reason"
         },
+        "failure_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskFailureKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "type": {
           "const": "RetryTask",
           "default": "RetryTask",
@@ -4427,6 +4438,17 @@
       "title": "TaskCallbackRequest",
       "type": "object"
     },
+    "TaskFailureKind": {
+      "description": "Cause of a task failure, when Airflow can establish it.",
+      "enum": [
+        "infra",
+        "application",
+        "timeout",
+        "manual"
+      ],
+      "title": "TaskFailureKind",
+      "type": "string"
+    },
     "TaskInstanceState": {
       "description": "All possible states that a Task Instance can be in.\n\nNote that None is also allowed, so always use this in a type hint with Optional.",
       "enum": [
@@ -4529,6 +4551,17 @@
           ],
           "default": null,
           "title": "Retry Reason"
+        },
+        "failure_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskFailureKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "loop_decision": {
           "anyOf": [

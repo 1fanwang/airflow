@@ -4454,6 +4454,41 @@ class TestTIUpdateState:
         assert tih.duration == (DEFAULT_END_DATE - DEFAULT_START_DATE).total_seconds()
         assert tih.rendered_map_index == DEFAULT_RENDERED_MAP_INDEX
 
+    @pytest.mark.parametrize("kind", [None, "infra", "application", "timeout"])
+    @pytest.mark.parametrize("state", [State.FAILED, State.UP_FOR_RETRY])
+    def test_worker_failure_kind_stays_on_ending_attempt(
+        self, client, session, create_task_instance, kind, state
+    ):
+        ti = create_task_instance(task_id="worker_failure_kind", state=State.RUNNING)
+        attempt_id = ti.id
+        session.commit()
+
+        response = client.patch(
+            f"/execution/task-instances/{attempt_id}/state",
+            json={
+                "state": state,
+                "end_date": DEFAULT_END_DATE.isoformat(),
+                "failure_kind": kind,
+                "retry_reason": "the worker policy explanation",
+            },
+        )
+
+        assert response.status_code == 204
+        session.expire_all()
+        attempt = session.get(TaskInstance, attempt_id)
+        assert attempt.failure_kind == kind
+        assert attempt.retry_reason == "the worker policy explanation"
+        if state == State.UP_FOR_RETRY:
+            successor = session.scalar(
+                select(TaskInstance).where(
+                    TaskInstance.dag_id == attempt.dag_id,
+                    TaskInstance.task_id == attempt.task_id,
+                    TaskInstance.run_id == attempt.run_id,
+                )
+            )
+            assert successor.id != attempt_id
+            assert successor.failure_kind is None
+
     def test_ti_update_state_retry_clears_rendered_map_index_in_history(
         self, client, session, create_task_instance
     ):

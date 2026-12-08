@@ -144,8 +144,9 @@ reason. In that case the existing reason stays in ``state_reason``. A worker-sid
 gets the task exception through ``error``; its ``reason`` argument does not contain the
 retry policy decision.
 
-Existing listeners can omit either argument. To receive the values across supported pluggy
-versions, declare the arguments without defaults: pluggy 1.5 and 1.6 omit defaulted
+The hookspec declares both fields as required but nullable. Existing listeners can omit
+either argument. An opting-in listener can register and receive the values on supported
+pluggy versions by declaring both arguments without defaults: pluggy 1.5 and 1.6 omit defaulted
 arguments, while 1.7 passes them when supplied. An older Airflow hookspec rejects a listener
 that requires a name it does not recognize. A plugin that supports both interfaces can keep
 its old signature everywhere or register a different listener for the installed interface,

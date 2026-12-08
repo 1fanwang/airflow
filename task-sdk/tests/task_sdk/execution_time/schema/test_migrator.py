@@ -73,6 +73,7 @@ from airflow.sdk.execution_time.comms import (
     GetXComSequenceSlice,
     PreviousTIResult,
     PutVariable,
+    RetryTask,
     StartupDetails,
     TaskState,
     VariableResult,
@@ -693,6 +694,27 @@ class TestRealBundleRetryReason:
         body = {"type": "TaskState", "state": "failed", "end_date": None, "rendered_map_index": None}
         out = real_migrator.upgrade(body, TaskState, "2026-06-16")
         assert out["retry_reason"] is None
+
+
+class TestRealBundleFailureKind:
+    @pytest.fixture
+    def real_migrator(self) -> SchemaVersionMigrator:
+        return get_schema_version_migrator()
+
+    @pytest.mark.parametrize("version", ["2026-06-16", "2026-10-30", "2027-02-28"])
+    @pytest.mark.parametrize("message_type", [TaskState, RetryTask])
+    def test_category_follows_supervisor_version(self, real_migrator, version, message_type):
+        message = message_type(
+            state="failed" if message_type is TaskState else "up_for_retry",
+            end_date=datetime.datetime(2026, 12, 7, tzinfo=datetime.UTC),
+            failure_kind="infra",
+        )
+        body = real_migrator.downgrade(message, version).model_dump()
+        if version == "2027-02-28":
+            assert body["failure_kind"] == "infra"
+        else:
+            assert "failure_kind" not in body
+            assert real_migrator.upgrade(body, message_type, version)["failure_kind"] is None
 
 
 class TestRealBundleXComBackendError:

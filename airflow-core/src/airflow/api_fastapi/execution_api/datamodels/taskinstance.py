@@ -36,6 +36,7 @@ from pydantic import (
 )
 from pydantic.json_schema import SkipJsonSchema
 
+from airflow._shared.state import TaskFailureKind
 from airflow.api_fastapi.common.region import OmitsMissingRegion, RegionId, RegionIndex, _drop_null_default
 from airflow.api_fastapi.common.types import UtcDateTime
 from airflow.api_fastapi.core_api.base import BaseModel, StrictBaseModel
@@ -119,6 +120,7 @@ class TITerminalStatePayload(StrictBaseModel):
     """When the task completed executing"""
     rendered_map_index: str | None = None
     retry_reason: str | None = None
+    failure_kind: TaskFailureKind | None = None
     hostname: str | None = None
     pid: int | None = None
     loop_decision: LoopDecisionPayload | None = None
@@ -251,6 +253,7 @@ class TIRetryStatePayload(StrictBaseModel):
     rendered_map_index: str | None = None
     retry_delay_seconds: float | None = None
     retry_reason: str | None = None
+    failure_kind: TaskFailureKind | None = None
 
 
 class TISkippedDownstreamTasksStatePayload(StrictBaseModel):

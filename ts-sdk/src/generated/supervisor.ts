@@ -590,6 +590,13 @@ export type EndDate6 = string;
 export type RenderedMapIndex2 = string | null;
 export type RetryDelaySeconds = number | null;
 export type RetryReason = string | null;
+/**
+ * Cause of a task failure, when Airflow can establish it.
+ *
+ * This interface was referenced by `SupervisorWireSchema`'s JSON-Schema
+ * via the `definition` "TaskFailureKind".
+ */
+export type TaskFailureKind = "infra" | "application" | "timeout" | "manual";
 export type Type67 = "RetryTask";
 export type Type68 = "SentFDs";
 export type Fds = number[];
@@ -1820,6 +1827,7 @@ export interface RetryTask {
   rendered_map_index?: RenderedMapIndex2;
   retry_delay_seconds?: RetryDelaySeconds;
   retry_reason?: RetryReason;
+  failure_kind?: TaskFailureKind | null;
   type?: Type67;
 }
 /**
@@ -1992,6 +2000,7 @@ export interface TaskState {
   type?: Type82;
   rendered_map_index?: RenderedMapIndex5;
   retry_reason?: RetryReason1;
+  failure_kind?: TaskFailureKind | null;
   loop_decision?: LoopDecisionPayload | null;
 }
 /**

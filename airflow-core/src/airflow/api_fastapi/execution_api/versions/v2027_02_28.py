@@ -28,9 +28,24 @@ from cadwyn import (
     schema,
 )
 
-from airflow.api_fastapi.execution_api.datamodels.taskinstance import TIRunContext, TISuccessStatePayload
+from airflow.api_fastapi.execution_api.datamodels.taskinstance import (
+    TIRetryStatePayload,
+    TIRunContext,
+    TISuccessStatePayload,
+    TITerminalStatePayload,
+)
 from airflow.api_fastapi.execution_api.datamodels.variable import VariablePostBody, VariableResponse
 from airflow.api_fastapi.execution_api.datamodels.xcom import GetXcomFilterParams
+
+
+class AddTaskFailureKind(VersionChange):
+    """Record the worker-observed category on the ending attempt."""
+
+    description = __doc__
+    instructions_to_migrate_to_previous_version = (
+        schema(TITerminalStatePayload).field("failure_kind").didnt_exist,
+        schema(TIRetryStatePayload).field("failure_kind").didnt_exist,
+    )
 
 
 class AddDagProcessorJobEndpoints(VersionChange):

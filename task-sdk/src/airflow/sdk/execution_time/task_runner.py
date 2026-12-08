@@ -56,6 +56,7 @@ from airflow.sdk.api.datamodels._generated import (
     ExternalClearTargetPayload,
     LoopDecisionPayload,
     PreviousTIResponse,
+    TaskFailureKind as APITaskFailureKind,
     TaskInstance,
     TaskInstanceState,
     TIRunContext,
@@ -1790,13 +1791,7 @@ def _run_task_and_map_outcome(
         # If a sensor in reschedule mode reaches timeout, task should not retry.
         log.exception("Task failed with exception", failure_kind=_get_task_failure_kind(e))
         log.info("::group::Post Execute")
-        ti.end_date = datetime.now(tz=UTC)
-        msg = TaskState(
-            state=TaskInstanceState.FAILED,
-            end_date=ti.end_date,
-            rendered_map_index=ti.rendered_map_index,
-            loop_decision=ti._loop_decision,
-        )
+        msg = _terminal_failure(ti, e)
         state = TaskInstanceState.FAILED
         error = e
     except (AirflowTaskTimeout, AirflowException, AirflowRuntimeError) as e:
@@ -1811,12 +1806,7 @@ def _run_task_and_map_outcome(
         # If these are thrown, we should mark the TI state as failed.
         log.exception("Task failed with exception", failure_kind=_get_task_failure_kind(e))
         log.info("::group::Post Execute")
-        ti.end_date = datetime.now(tz=UTC)
-        msg = TaskState(
-            state=TaskInstanceState.FAILED,
-            end_date=ti.end_date,
-            rendered_map_index=ti.rendered_map_index,
-        )
+        msg = _terminal_failure(ti, e)
         state = TaskInstanceState.FAILED
         error = e
     except SystemExit as e:
@@ -2028,7 +2018,7 @@ def _handle_handler_failure(
     """
     log.exception("Task failed with exception", failure_kind=_get_task_failure_kind(exception))
     if isinstance(exception, (AirflowFailException, AirflowSensorTimeout, AirflowTaskTerminated)):
-        return _terminal_failure(ti), TaskInstanceState.FAILED, exception
+        return _terminal_failure(ti, exception), TaskInstanceState.FAILED, exception
     try:
         msg, state = _handle_current_task_failed(ti, exception, log, context)
     except Exception:
@@ -2036,24 +2026,45 @@ def _handle_handler_failure(
         # escape, losing the callbacks this whole function exists to preserve, so fail
         # closed on a plain FAILED state instead.
         log.exception("Could not determine terminal state, failing closed")
-        return _terminal_failure(ti), TaskInstanceState.FAILED, exception
+        return _terminal_failure(ti, exception), TaskInstanceState.FAILED, exception
     return msg, state, exception
 
 
-def _terminal_failure(ti: RuntimeTaskInstance) -> TaskState:
+def _terminal_failure(ti: RuntimeTaskInstance, exception: BaseException) -> TaskState:
     """Build a plain FAILED terminal message, bypassing any retry decision."""
     ti.end_date = datetime.now(tz=UTC)
+    failure_kind = _get_task_failure_kind(exception)
     return TaskState(
         state=TaskInstanceState.FAILED,
         end_date=ti.end_date,
         rendered_map_index=ti.rendered_map_index,
+        failure_kind=APITaskFailureKind(failure_kind) if failure_kind is not None else None,
+        retry_reason=_get_task_failure_reason(exception),
+        loop_decision=ti._loop_decision,
     )
 
 
 def _get_task_failure_kind(error: BaseException | None) -> TaskFailureKind | None:
+    if isinstance(error, AirflowTaskTimeout):
+        return TaskFailureKind.TIMEOUT
+    if isinstance(error, AirflowException) and (
+        error.failure_kind is not None or error.failure_reason is not None
+    ):
+        try:
+            return TaskFailureKind(error.failure_kind) if error.failure_kind is not None else None
+        except (TypeError, ValueError):
+            return None
     if error is None or isinstance(error, (AirflowTaskTerminated, AirflowRuntimeError)):
         return None
-    return TaskFailureKind.TIMEOUT if isinstance(error, AirflowTaskTimeout) else TaskFailureKind.APPLICATION
+    return TaskFailureKind.APPLICATION
+
+
+def _get_task_failure_reason(error: BaseException | None) -> str | None:
+    from airflow.sdk._shared.secrets_masker import redact
+
+    if isinstance(error, AirflowException) and error.failure_reason is not None:
+        return str(redact(error.failure_reason))[:500]
+    return None
 
 
 def _handle_current_task_failed(
@@ -2076,6 +2087,7 @@ def _handle_current_task_failed(
     from airflow.sdk.definitions.retry_policy import RetryAction
 
     failure_kind: TaskFailureKind | None = _get_task_failure_kind(exception)
+    reason: str | None = _get_task_failure_reason(exception)
     decision = _evaluate_retry_policy(ti, exception, log, context)
     if decision is not None and decision.action == RetryAction.FAIL:
         ti.end_date = datetime.now(tz=UTC)
@@ -2084,7 +2096,8 @@ def _handle_current_task_failed(
                 state=TaskInstanceState.FAILED,
                 end_date=ti.end_date,
                 rendered_map_index=ti.rendered_map_index,
-                retry_reason=decision.reason[:500] if decision.reason is not None else None,
+                retry_reason=decision.reason[:500] if decision.reason is not None else reason,
+                failure_kind=APITaskFailureKind(failure_kind) if failure_kind is not None else None,
             ),
             TaskInstanceState.FAILED,
         )
@@ -2093,7 +2106,7 @@ def _handle_current_task_failed(
             ti=ti,
             log=log,
             retry_delay_override=decision.retry_delay,
-            retry_reason=decision.reason,
+            retry_reason=decision.reason if decision.reason is not None else reason,
             failure_kind=failure_kind,
         )
     if decision is not None and decision.action == RetryAction.RESCHEDULE:
@@ -2117,7 +2130,7 @@ def _handle_current_task_failed(
         if decision.reason:
             reason = f"{reason}: {decision.reason}"
         return _finalize_task_failure(ti=ti, log=log, retry_reason=reason, failure_kind=failure_kind)
-    return _finalize_task_failure(ti=ti, log=log, failure_kind=failure_kind)
+    return _finalize_task_failure(ti=ti, log=log, retry_reason=reason, failure_kind=failure_kind)
 
 
 def _reschedule_count(ti: RuntimeTaskInstance) -> int:
@@ -2177,7 +2190,7 @@ def _finalize_task_failure(
         ti._failure_metrics_emitted = True
 
     if ti._ti_context_from_server and ti._ti_context_from_server.should_retry:
-        retry_kwargs: dict[str, Any] = {"end_date": end_date}
+        retry_kwargs: dict[str, Any] = {"end_date": end_date, "failure_kind": failure_kind}
         if retry_delay_override is not None:
             retry_kwargs["retry_delay_seconds"] = retry_delay_override.total_seconds()
         if retry_reason is not None:
@@ -2188,7 +2201,7 @@ def _finalize_task_failure(
         # try_number and max_tries alongside and need not guess when retries was never set.
         retry_reason = retry_reason[:500]
         log.info(
-            "Retry policy requested a retry but no attempts remain",
+            "Task failed with no retries remaining",
             reason=retry_reason,
             try_number=ti.try_number,
             max_tries=ti._ti_context_from_server.max_tries if ti._ti_context_from_server else None,
@@ -2199,6 +2212,7 @@ def _finalize_task_failure(
             end_date=end_date,
             rendered_map_index=ti.rendered_map_index,
             retry_reason=retry_reason,
+            failure_kind=APITaskFailureKind(failure_kind) if failure_kind is not None else None,
         ),
         TaskInstanceState.FAILED,
     )
@@ -2690,6 +2704,7 @@ def finalize(
 
     log.debug("Running finalizers", ti=ti)
     failure_kind: TaskFailureKind | None = _get_task_failure_kind(error)
+    reason: str | None = _get_task_failure_reason(error)
     if state == TaskInstanceState.SUCCESS:
         _run_task_state_change_callbacks(task, "on_success_callback", context, log)
         try:
@@ -2714,7 +2729,7 @@ def finalize(
                 task_instance=ti,
                 error=error,
                 failure_kind=failure_kind,
-                reason=None,
+                reason=reason,
             )
         except Exception:
             log.exception("error calling listener")
@@ -2728,7 +2743,7 @@ def finalize(
                 task_instance=ti,
                 error=error,
                 failure_kind=failure_kind,
-                reason=None,
+                reason=reason,
             )
         except Exception:
             log.exception("error calling listener")

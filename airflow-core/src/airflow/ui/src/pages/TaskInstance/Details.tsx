@@ -177,6 +177,14 @@ export const Details = () => {
               <Table.Cell>{tryStateReason}</Table.Cell>
             </Table.Row>
           )}
+          {tryInstance?.state === "failed" || tryInstance?.state === "up_for_retry" ? (
+            <Table.Row>
+              <Table.Cell>{translate("taskInstance.failureKind")}</Table.Cell>
+              <Table.Cell>
+                {translate(`taskInstance.failureKinds.${tryInstance.failure_kind ?? "notRecorded"}`)}
+              </Table.Cell>
+            </Table.Row>
+          ) : undefined}
           <Table.Row>
             <Table.Cell>{translate("taskId")}</Table.Cell>
             <Table.Cell>

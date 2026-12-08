@@ -1856,7 +1856,26 @@ class ActivitySubprocess(WatchedSubprocess):
                 )
             return
 
-        # Without a worker outcome, only report inferred states that finish() accepts.
+        if self._terminal_state is None and self._inferred_failure_reason == "execution_timeout":
+            end_date = datetime.now(tz=UTC)
+            msg = (
+                RetryTask(
+                    end_date=end_date,
+                    failure_kind=TaskFailureKind.TIMEOUT,
+                    retry_reason=self._inferred_failure_reason,
+                )
+                if self._should_retry
+                else TaskState(
+                    state=TaskInstanceState.FAILED,
+                    end_date=end_date,
+                    failure_kind=TaskFailureKind.TIMEOUT,
+                    retry_reason=self._inferred_failure_reason,
+                )
+            )
+            self._send_terminal_state_msg(msg)
+            return
+
+        # Other missing outcomes retain their existing exit-code handling.
         if self.final_state not in STATES_SENT_DIRECTLY:
             self.client.task_instances.finish(
                 id=self.id,
@@ -1881,6 +1900,7 @@ class ActivitySubprocess(WatchedSubprocess):
                     when=msg.end_date or datetime.now(tz=UTC),
                     rendered_map_index=self._rendered_map_index,
                     retry_reason=msg.retry_reason,
+                    failure_kind=msg.failure_kind,
                     loop_decision=_redact_loop_decision(msg.loop_decision, self.process_log),
                 )
             elif isinstance(msg, SucceedTask):
@@ -1900,6 +1920,7 @@ class ActivitySubprocess(WatchedSubprocess):
                     rendered_map_index=self._rendered_map_index,
                     retry_delay_seconds=getattr(msg, "retry_delay_seconds", None),
                     retry_reason=getattr(msg, "retry_reason", None),
+                    failure_kind=msg.failure_kind,
                 )
             elif isinstance(msg, DeferTask):
                 self.client.task_instances.defer(self.id, msg)

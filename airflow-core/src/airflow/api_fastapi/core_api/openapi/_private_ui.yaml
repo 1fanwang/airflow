@@ -6363,6 +6363,15 @@ components:
       - event
       title: StructuredLogMessage
       description: An individual log message.
+    TaskFailureKind:
+      type: string
+      enum:
+      - infra
+      - application
+      - timeout
+      - manual
+      title: TaskFailureKind
+      description: Cause of a task failure, when Airflow can establish it.
     TaskInletAssetReference:
       properties:
         dag_id:
@@ -6449,6 +6458,10 @@ components:
         state:
           anyOf:
           - $ref: '#/components/schemas/TaskInstanceState'
+          - type: 'null'
+        failure_kind:
+          anyOf:
+          - $ref: '#/components/schemas/TaskFailureKind'
           - type: 'null'
         try_number:
           type: integer

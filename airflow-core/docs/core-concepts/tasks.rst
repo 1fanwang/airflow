@@ -362,10 +362,28 @@ The Task SDK reports ``application`` for a task exception and ``timeout`` for
 ``timeout`` label. A termination signal or an SDK runtime error has no known category.
 The worker notifies its listeners locally. If the task process cannot stop after
 ``execution_timeout`` and its grace period, the supervisor logs ``timeout`` when it
-intervenes. If the process dies from that signal without reporting an outcome and has no
-retry left, the supervisor records ``execution_timeout`` on the failed try. It does not
-send a retry or run listeners on the stopped worker's behalf. Marking a task failed through
-the public API notifies API-side listeners with ``manual``.
+intervenes. If the process dies from that signal without reporting an outcome, the
+supervisor reports ``timeout`` and ``execution_timeout`` using the server's existing retry
+eligibility. It preserves any accepted worker outcome and does not run listeners on the
+stopped worker's behalf. Marking a task failed through the public API records ``manual``
+and notifies API-side listeners.
+
+An operator that observes an external workload failure can attach its verified cause to
+the original ``AirflowException`` before raising it. This does not imply that the Airflow
+worker was lost:
+
+.. code-block:: python
+
+    from airflow.sdk.exceptions import TaskFailureKind
+
+    error.failure_kind = TaskFailureKind.INFRA
+    error.failure_reason = "PreemptionByScheduler"
+    raise error
+
+A diagnostic reason with ``failure_kind=None`` leaves the category unknown. Leaving both
+attributes unset preserves the classification above. The exception type and message stay
+unchanged. A retry-policy explanation takes precedence over this diagnostic in
+``state_reason``; worker listeners receive the diagnostic separately through ``reason``.
 
 A custom executor can pass a category and a short reason to
 :meth:`~airflow.executors.base_executor.BaseExecutor.fail`. Executor authors can import
@@ -378,8 +396,11 @@ try unless the worker already recorded a reason there. A retry policy runs on th
 it cannot run after the worker is lost. Executor reasons are limited to 500 characters
 after masking registered secrets. The task instance page and the public API's
 ``state_reason`` keep the reason on the failed try even after a later try succeeds.
+The nullable ``failure_kind`` field also belongs to that try and is available through the
+tries API and the task instance Details page. Existing attempts retain an unknown category
+after migration rather than receiving an inferred one. A new attempt starts without a category.
 While a retry is waiting, it also displays the previous try's reason; scheduling the
-next try clears that copy. ``failure_kind`` is not stored on the try.
+next try clears that copy.
 
 Tagged metrics backends add a bounded ``failure_kind`` label to ``ti_failures`` and
 ``operator_failures``. An unset cause becomes ``unclassified`` in metrics only; listener

@@ -2448,6 +2448,11 @@ export type TaskDependencyResponse = {
 };
 
 /**
+ * Cause of a task failure, when Airflow can establish it.
+ */
+export type TaskFailureKind = 'infra' | 'application' | 'timeout' | 'manual';
+
+/**
  * Task inlet reference serializer for assets.
  */
 export type TaskInletAssetReference = {
@@ -2511,6 +2516,7 @@ export type TaskInstanceHistoryResponse = {
     end_date: string | null;
     duration: number | null;
     state: TaskInstanceState | null;
+    failure_kind?: TaskFailureKind | null;
     try_number: number;
     max_tries: number;
     task_display_name: string;
@@ -2559,6 +2565,7 @@ export type TaskInstanceResponse = {
     end_date: string | null;
     duration: number | null;
     state: TaskInstanceState | null;
+    failure_kind?: TaskFailureKind | null;
     try_number: number;
     max_tries: number;
     task_display_name: string;

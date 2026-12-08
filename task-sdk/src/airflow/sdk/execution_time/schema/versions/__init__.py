@@ -51,6 +51,7 @@ def get_bundle() -> VersionBundle:
         AddCallbackContextToDagFileParseRequest,
         AddExecutionTimeoutToSupervisorTIRunContext,
         AddExternalClearTargetToSucceedTask,
+        AddFailureKindToTaskOutcomes,
         AddXComBackendErrorType,
         MakeSupervisorVariableValueNonNullable,
     )
@@ -62,6 +63,7 @@ def get_bundle() -> VersionBundle:
             AddCallbackContextToDagFileParseRequest,
             AddExecutionTimeoutToSupervisorTIRunContext,
             AddExternalClearTargetToSucceedTask,
+            AddFailureKindToTaskOutcomes,
             MakeSupervisorVariableValueNonNullable,
             AddXComBackendErrorType,
         ),

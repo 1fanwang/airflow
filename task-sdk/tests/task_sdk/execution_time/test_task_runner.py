@@ -71,7 +71,7 @@ from airflow.sdk import (
 )
 from airflow.sdk._shared.observability.metrics.base_stats_logger import StatsLogger
 from airflow.sdk._shared.secrets_masker import _secrets_masker
-from airflow.sdk._shared.state import AssetScope, TaskFailureKind, TaskScope
+from airflow.sdk._shared.state import AssetScope, TaskScope
 from airflow.sdk.api.datamodels._generated import (
     AssetProfile,
     AssetResponse,
@@ -79,6 +79,7 @@ from airflow.sdk.api.datamodels._generated import (
     DagRunState,
     ExternalClearTargetPayload,
     PreviousTIResponse,
+    TaskFailureKind as APITaskFailureKind,
     TaskInstance,
     TaskInstanceState,
     TIRunContext,
@@ -111,6 +112,7 @@ from airflow.sdk.exceptions import (
     ErrorType,
     TaskAwaitingInput,
     TaskDeferred,
+    TaskFailureKind,
 )
 from airflow.sdk.execution_time import context as context_module, task_runner
 from airflow.sdk.execution_time.comms import (
@@ -1618,6 +1620,114 @@ def test_plain_retries_exhausted_has_no_reason(create_runtime_ti, mock_superviso
     assert msg.retry_reason is None
 
 
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        (TaskFailureKind.INFRA, "PreemptionByScheduler"),
+        (TaskFailureKind.APPLICATION, "WorkloadFailed"),
+        (None, "OOMKilled"),
+        (None, "SIGKILL"),
+        (None, "WorkerLost"),
+        (None, "HTTP404"),
+    ],
+)
+@pytest.mark.parametrize("policy_reason", [None, "policy explanation"])
+@pytest.mark.parametrize("should_retry", [False, True])
+@pytest.mark.parametrize("exception_base", [AirflowException, AirflowFailException])
+@pytest.mark.parametrize("failure_phase", ["execute", "on_execute_callback"])
+def test_operator_cause_preserves_original_exception(
+    create_runtime_ti,
+    mock_supervisor_comms,
+    listener_manager,
+    kind,
+    reason,
+    policy_reason,
+    should_retry,
+    exception_base,
+    failure_phase,
+):
+    class WorkloadError(exception_base):
+        pass
+
+    original = WorkloadError("the original workload error")
+    original.failure_kind = kind
+    original.failure_reason = reason
+    received = {}
+
+    class Listener:
+        @hookimpl
+        def on_task_instance_failed(self, previous_state, task_instance, error, failure_kind, reason):
+            received.update(error=error, kind=failure_kind, reason=reason)
+
+    class WorkloadOperator(BaseOperator):
+        def execute(self, context):
+            raise original
+
+    def fail_before_execute(context):
+        raise original
+
+    listener_manager(Listener())
+    policy = (
+        ExceptionRetryPolicy(
+            rules=[RetryRule(exception=WorkloadError, action=RetryAction.RETRY, reason=policy_reason)]
+        )
+        if policy_reason is not None
+        else None
+    )
+    task = WorkloadOperator(
+        task_id="workload",
+        retries=1,
+        retry_policy=policy,
+        on_execute_callback=fail_before_execute if failure_phase == "on_execute_callback" else None,
+    )
+    ti = create_runtime_ti(task=task, should_retry=should_retry)
+    context = ti.get_template_context()
+    log = mock.MagicMock(spec=structlog.typing.FilteringBoundLogger)
+
+    state, msg, error = run(ti=ti, context=context, log=log)
+    finalize(ti=ti, state=state, context=context, log=log, error=error)
+
+    assert error is original
+    assert str(error) == "the original workload error"
+    forced_failure = exception_base is AirflowFailException
+    assert state == (
+        TaskInstanceState.UP_FOR_RETRY if should_retry and not forced_failure else TaskInstanceState.FAILED
+    )
+    assert msg.retry_reason == ((policy_reason if not forced_failure else None) or reason)
+    assert msg.failure_kind == kind
+    assert received == {"error": original, "kind": kind, "reason": reason}
+
+
+@pytest.mark.enable_redact
+def test_operator_cause_reason_is_masked_before_truncation(
+    create_runtime_ti, mock_supervisor_comms, listener_manager
+):
+    _secrets_masker().add_mask("secret-crosses-the-limit", None)
+    received = {}
+
+    class Listener:
+        @hookimpl
+        def on_task_instance_failed(self, previous_state, task_instance, error, failure_kind, reason):
+            received["reason"] = reason
+
+    class WorkloadOperator(BaseOperator):
+        def execute(self, context):
+            error = AirflowException("remote workload failed")
+            error.failure_reason = "x" * 490 + "secret-crosses-the-limit"
+            raise error
+
+    listener_manager(Listener())
+    ti = create_runtime_ti(task=WorkloadOperator(task_id="workload"))
+    context = ti.get_template_context()
+    log = mock.MagicMock(spec=structlog.typing.FilteringBoundLogger)
+
+    state, msg, error = run(ti=ti, context=context, log=log)
+    finalize(ti=ti, state=state, context=context, log=log, error=error)
+
+    assert msg.retry_reason == "x" * 490 + "***"
+    assert received["reason"] == "x" * 490 + "***"
+
+
 def test_run_downstream_skipped(mocked_parse, create_runtime_ti, mock_supervisor_comms, listener_manager):
     listener = TestTaskRunnerCallsListeners.CustomListener()
     listener_manager(listener)
@@ -1749,7 +1859,7 @@ def test_exhausted_logs_about_retry_policy_decision(create_runtime_ti, mock_supe
     events = [call.args[0] for call in log.info.call_args_list if call.args]
     assert events.count("Retry policy decision") == 1
     assert log.info.call_args_list[-1] == mock.call(
-        "Retry policy requested a retry but no attempts remain",
+        "Task failed with no retries remaining",
         reason="rate limit",
         try_number=3,
         max_tries=2,
@@ -1849,13 +1959,20 @@ def test_retry_policy_reschedule_without_delay_uses_the_task_retry_delay(
         pytest.param(
             1,
             TaskInstanceState.UP_FOR_RETRY,
-            lambda now, reason: RetryTask(end_date=now, retry_reason=reason),
+            lambda now, reason: RetryTask(
+                end_date=now, retry_reason=reason, failure_kind=APITaskFailureKind.APPLICATION
+            ),
             id="retry-left",
         ),
         pytest.param(
             0,
             TaskInstanceState.FAILED,
-            lambda now, reason: TaskState(state=TaskInstanceState.FAILED, end_date=now, retry_reason=reason),
+            lambda now, reason: TaskState(
+                state=TaskInstanceState.FAILED,
+                end_date=now,
+                retry_reason=reason,
+                failure_kind=APITaskFailureKind.APPLICATION,
+            ),
             id="no-retry-left",
         ),
     ],
@@ -2034,6 +2151,7 @@ def test_run_raises_base_exception(time_machine, create_runtime_ti, mock_supervi
         msg=TaskState(
             state=TaskInstanceState.FAILED,
             end_date=instant,
+            failure_kind=TaskFailureKind.APPLICATION,
         ),
     )
 
@@ -2056,7 +2174,9 @@ def test_run_raises_system_exit(time_machine, create_runtime_ti, mock_supervisor
 
     assert ti.state == TaskInstanceState.FAILED
 
-    mock_supervisor_comms.send.assert_called_with(TaskState(state=TaskInstanceState.FAILED, end_date=instant))
+    mock_supervisor_comms.send.assert_called_with(
+        TaskState(state=TaskInstanceState.FAILED, end_date=instant, failure_kind=TaskFailureKind.APPLICATION)
+    )
 
     log.exception.assert_not_called()
     log.error.assert_called_with(mock.ANY, exit_code=10, failure_kind=TaskFailureKind.APPLICATION)
@@ -2081,7 +2201,9 @@ def test_run_raises_airflow_exception(time_machine, create_runtime_ti, mock_supe
 
     assert ti.state == TaskInstanceState.FAILED
 
-    mock_supervisor_comms.send.assert_called_with(TaskState(state=TaskInstanceState.FAILED, end_date=instant))
+    mock_supervisor_comms.send.assert_called_with(
+        TaskState(state=TaskInstanceState.FAILED, end_date=instant, failure_kind=TaskFailureKind.APPLICATION)
+    )
 
 
 def test_run_task_timeout(time_machine, create_runtime_ti, mock_supervisor_comms):
@@ -2104,7 +2226,9 @@ def test_run_task_timeout(time_machine, create_runtime_ti, mock_supervisor_comms
     assert ti.state == TaskInstanceState.FAILED
 
     # this state can only be reached if the try block passed down the exception to handler of AirflowTaskTimeout
-    mock_supervisor_comms.send.assert_called_with(TaskState(state=TaskInstanceState.FAILED, end_date=instant))
+    mock_supervisor_comms.send.assert_called_with(
+        TaskState(state=TaskInstanceState.FAILED, end_date=instant, failure_kind=TaskFailureKind.TIMEOUT)
+    )
 
 
 def test_execution_timeout(create_runtime_ti, mock_supervisor_comms):
@@ -2561,7 +2685,13 @@ def test_run_basic_failed(
     assert ti.state == TaskInstanceState.FAILED
 
     mock_supervisor_comms.send.assert_called_once_with(
-        msg=TaskState(state=TaskInstanceState.FAILED, end_date=instant)
+        msg=TaskState(
+            state=TaskInstanceState.FAILED,
+            end_date=instant,
+            failure_kind=None
+            if isinstance(fail_with_exception, AirflowTaskTerminated)
+            else TaskFailureKind.APPLICATION,
+        )
     )
 
 
@@ -2589,7 +2719,9 @@ def test_airflow_fail_exception_does_not_retry(
 
     assert ti.state == TaskInstanceState.FAILED
     mock_supervisor_comms.send.assert_called_with(
-        msg=TaskState(state=TaskInstanceState.FAILED, end_date=instant)
+        msg=TaskState(
+            state=TaskInstanceState.FAILED, end_date=instant, failure_kind=TaskFailureKind.APPLICATION
+        )
     )
 
 
@@ -7301,14 +7433,14 @@ class TestTaskInstanceMetrics:
             backend.incr.assert_any_call("ti_successes", tags=stats_tags)
 
     @pytest.mark.parametrize("failure_kind", [None, *TaskFailureKind])
-    @mock.patch("airflow.sdk._shared.observability.metrics.stats._get_backend")
+    @mock.patch(target="airflow.sdk._shared.observability.metrics.stats._get_backend", autospec=True)
     def test_failure_metric_kind_is_bounded(self, mock_get_backend, failure_kind, create_runtime_ti):
         task = PythonOperator(task_id="test", python_callable=lambda: None)
         ti = create_runtime_ti(task=task)
         backend = mock.MagicMock(spec=StatsLogger)
         mock_get_backend.return_value = backend
 
-        task_runner._finalize_task_failure(ti=ti, log=mock.MagicMock(), failure_kind=failure_kind)
+        task_runner._finalize_task_failure(ti=ti, log=structlog.get_logger(), failure_kind=failure_kind)
 
         tags = {
             **ti.stats_tags,

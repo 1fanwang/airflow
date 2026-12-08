@@ -937,8 +937,10 @@ def _create_ti_state_update_query_and_update_state(
 
         if updated_state == TaskInstanceState.FAILED:
             # This is the only case needs extra handling for TITerminalStatePayload
-            if isinstance(ti_patch_payload, TITerminalStatePayload) and ti_patch_payload.retry_reason:
-                query = query.values(retry_reason=ti_patch_payload.retry_reason[:500])
+            if isinstance(ti_patch_payload, TITerminalStatePayload):
+                query = query.values(failure_kind=ti_patch_payload.failure_kind)
+                if ti_patch_payload.retry_reason:
+                    query = query.values(retry_reason=ti_patch_payload.retry_reason[:500])
             if ti is not None:
                 _handle_fail_fast_for_dag(ti=ti, dag_id=dag_id, session=session, dag_bag=dag_bag)
         elif isinstance(ti_patch_payload, TIRetryStatePayload):
@@ -947,6 +949,7 @@ def _create_ti_state_update_query_and_update_state(
             if ti is not None:
                 ti.retry_delay_override = retry_delay_override
                 ti.retry_reason = retry_reason
+                ti.failure_kind = ti_patch_payload.failure_kind
                 ti.end_date = ti_patch_payload.end_date
                 ti.set_duration()
                 if "rendered_map_index" in ti_patch_payload.model_fields_set:
@@ -954,7 +957,11 @@ def _create_ti_state_update_query_and_update_state(
             # Store retry policy overrides so next_retry_datetime() can read them.
             # These are cleared on clear, when the next attempt is scheduled or deferred, and
             # when the task enters RUNNING (ti_run).
-            query = query.values(retry_delay_override=retry_delay_override, retry_reason=retry_reason)
+            query = query.values(
+                retry_delay_override=retry_delay_override,
+                retry_reason=retry_reason,
+                failure_kind=ti_patch_payload.failure_kind,
+            )
         elif isinstance(ti_patch_payload, TISuccessStatePayload):
             if ti is not None:
                 asset_callbacks = TI.register_asset_changes_in_db(

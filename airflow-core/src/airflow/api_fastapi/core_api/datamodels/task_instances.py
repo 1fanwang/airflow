@@ -35,6 +35,7 @@ from pydantic import (
 )
 
 from airflow._shared.secrets_masker import redact
+from airflow._shared.state import TaskFailureKind
 from airflow.api_fastapi.common.region import OmitsMissingRegion, RegionId, RegionIndex
 from airflow.api_fastapi.core_api.base import BaseModel, StrictBaseModel
 from airflow.api_fastapi.core_api.datamodels.dag_versions import DagVersionResponse
@@ -75,6 +76,7 @@ class TaskInstanceResponse(OmitsMissingRegion, BaseModel):
     end_date: datetime | None
     duration: float | None
     state: TaskInstanceState | None
+    failure_kind: TaskFailureKind | None = None
     try_number: int
     max_tries: int
     task_display_name: str

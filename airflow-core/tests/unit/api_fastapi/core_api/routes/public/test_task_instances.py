@@ -39,7 +39,7 @@ from airflow.api_fastapi.auth.managers.simple.user import SimpleAuthManagerUser
 from airflow.api_fastapi.core_api.services.public import task_instances as task_instances_service
 from airflow.dag_processing.bundles.manager import DagBundlesManager
 from airflow.dag_processing.dagbag import DagBag, sync_bag_to_db
-from airflow.executors.base_executor import BaseExecutor
+from airflow.executors.base_executor import BaseExecutor, TaskFailureKind
 from airflow.executors.workloads.types import TaskInstanceUuid
 from airflow.jobs.job import Job
 from airflow.jobs.scheduler_job_runner import SchedulerJobRunner
@@ -83,8 +83,6 @@ if TYPE_CHECKING:
 
     from fastapi.testclient import TestClient
     from pytest_mock import MockerFixture
-
-    from airflow._shared.state import TaskFailureKind
 
     from tests_common.pytest_plugin import DagMaker
 
@@ -509,6 +507,7 @@ class TestGetTaskInstance(TestTaskInstanceEndpoint):
             "triggerer_job": None,
             "team_name": None,
             "state_reason": None,
+            "failure_kind": None,
             "retry_at": None,
         }
 
@@ -629,6 +628,7 @@ class TestGetTaskInstance(TestTaskInstanceEndpoint):
             "triggerer_job": None,
             "team_name": None,
             "state_reason": None,
+            "failure_kind": None,
             "retry_at": None,
             "dag_version": {
                 "id": response_data["dag_version"]["id"],
@@ -729,6 +729,7 @@ class TestGetTaskInstance(TestTaskInstanceEndpoint):
             },
             "team_name": None,
             "state_reason": None,
+            "failure_kind": None,
             "retry_at": None,
         }
 
@@ -787,6 +788,7 @@ class TestGetTaskInstance(TestTaskInstanceEndpoint):
             "triggerer_job": None,
             "team_name": None,
             "state_reason": None,
+            "failure_kind": None,
             "retry_at": None,
         }
 
@@ -848,6 +850,7 @@ class TestGetTaskInstance(TestTaskInstanceEndpoint):
             "triggerer_job": None,
             "team_name": None,
             "state_reason": None,
+            "failure_kind": None,
             "retry_at": None,
         }
 
@@ -985,6 +988,7 @@ class TestGetMappedTaskInstance(TestTaskInstanceEndpoint):
                 "triggerer_job": None,
                 "team_name": None,
                 "state_reason": None,
+                "failure_kind": None,
                 "retry_at": None,
             }
 
@@ -3247,6 +3251,7 @@ class TestGetTaskInstanceTry(TestTaskInstanceEndpoint):
                 "version_number": 1,
             },
             "state_reason": None,
+            "failure_kind": None,
             "retry_at": None,
         }
 
@@ -3263,8 +3268,14 @@ class TestGetTaskInstanceTry(TestTaskInstanceEndpoint):
         assert response.json()["state_reason"] == "auth error, do not retry"
 
     @pytest.mark.parametrize("retries", [0, 1], ids=["final-failure", "next-try-succeeds"])
+    @pytest.mark.parametrize("kind", [None, *TaskFailureKind])
     def test_executor_reason_belongs_to_the_failed_try(
-        self, test_client: TestClient, dag_maker: DagMaker, session: Session, retries: int
+        self,
+        test_client: TestClient,
+        dag_maker: DagMaker,
+        session: Session,
+        retries: int,
+        kind: TaskFailureKind | None,
     ) -> None:
         with dag_maker(dag_id="executor_reason", session=session, serialized=True):
             MockOperator(task_id="task", retries=retries)
@@ -3274,7 +3285,7 @@ class TestGetTaskInstanceTry(TestTaskInstanceEndpoint):
         attempt.try_number = 1
         session.flush()
         executor = BaseExecutor()
-        executor.fail(key=TaskInstanceUuid(attempt.id), reason="WorkerLost")
+        executor.fail(key=TaskInstanceUuid(attempt.id), failure_kind=kind, reason="ObservedFailure")
         SchedulerJobRunner(job=Job(), executors=[executor])._process_executor_events(
             executor=executor, session=session
         )
@@ -3287,12 +3298,17 @@ class TestGetTaskInstanceTry(TestTaskInstanceEndpoint):
         failed = test_client.get(f"{path}/tries/1")
         current = test_client.get(path)
         assert failed.status_code == current.status_code == 200
-        assert (failed.json()["state"], failed.json()["state_reason"]) == ("failed", "WorkerLost")
-        expected = (2, "success", None) if retries else (1, "failed", "WorkerLost")
+        assert (failed.json()["state"], failed.json()["state_reason"], failed.json()["failure_kind"]) == (
+            "failed",
+            "ObservedFailure",
+            kind,
+        )
+        expected = (2, "success", None, None) if retries else (1, "failed", "ObservedFailure", kind)
         assert (
             current.json()["try_number"],
             current.json()["state"],
             current.json()["state_reason"],
+            current.json()["failure_kind"],
         ) == expected
 
     @pytest.fixture
@@ -3366,6 +3382,7 @@ class TestGetTaskInstanceTry(TestTaskInstanceEndpoint):
                 "version_number": 1,
             },
             "state_reason": None,
+            "failure_kind": None,
             "retry_at": None,
         }
 
@@ -3451,6 +3468,7 @@ class TestGetTaskInstanceTry(TestTaskInstanceEndpoint):
                     "version_number": 1,
                 },
                 "state_reason": None,
+                "failure_kind": None,
                 "retry_at": None,
             }
 
@@ -3522,6 +3540,7 @@ class TestGetTaskInstanceTry(TestTaskInstanceEndpoint):
                 "version_number": 1,
             },
             "state_reason": None,
+            "failure_kind": None,
             "retry_at": None,
         }
 
@@ -3574,6 +3593,7 @@ class TestGetTaskInstanceTry(TestTaskInstanceEndpoint):
                 "version_number": 1,
             },
             "state_reason": None,
+            "failure_kind": None,
             "retry_at": None,
         }
 
@@ -3654,6 +3674,7 @@ class TestGetTaskInstanceTry(TestTaskInstanceEndpoint):
                 "dag_display_name": "dag_with_multiple_versions",
             },
             "state_reason": None,
+            "failure_kind": None,
             "retry_at": None,
         }
 
@@ -4924,6 +4945,7 @@ class TestPostClearTaskInstances(TestTaskInstanceEndpoint):
                 "triggerer_job": None,
                 "team_name": None,
                 "state_reason": None,
+                "failure_kind": None,
                 "retry_at": None,
                 "try_number": 1,
                 "unixname": getuser(),
@@ -5881,6 +5903,7 @@ class TestGetTaskInstanceTries(TestTaskInstanceEndpoint):
                         "version_number": 1,
                     },
                     "state_reason": None,
+                    "failure_kind": None,
                     "retry_at": None,
                 },
                 {
@@ -5923,6 +5946,7 @@ class TestGetTaskInstanceTries(TestTaskInstanceEndpoint):
                         "version_number": 1,
                     },
                     "state_reason": None,
+                    "failure_kind": None,
                     "retry_at": None,
                 },
             ],
@@ -6043,6 +6067,7 @@ class TestGetTaskInstanceTries(TestTaskInstanceEndpoint):
                             "version_number": 1,
                         },
                         "state_reason": None,
+                        "failure_kind": None,
                         "retry_at": None,
                     },
                     {
@@ -6085,6 +6110,7 @@ class TestGetTaskInstanceTries(TestTaskInstanceEndpoint):
                             "version_number": 1,
                         },
                         "state_reason": None,
+                        "failure_kind": None,
                         "retry_at": None,
                     },
                 ],
@@ -6157,6 +6183,7 @@ class TestGetTaskInstanceTries(TestTaskInstanceEndpoint):
                 "dag_display_name": "dag_with_multiple_versions",
             },
             "state_reason": None,
+            "failure_kind": None,
             "retry_at": None,
         }
 
@@ -6861,7 +6888,8 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
         response = test_client.patch(url=self.ENDPOINT_URL, json={"new_state": "failed"})
 
         assert response.status_code == 200, response.text
-        assert test_client.get(self.ENDPOINT_URL).json()["state"] == "failed"
+        detail = test_client.get(self.ENDPOINT_URL).json()
+        assert (detail["state"], detail["failure_kind"]) == ("failed", "manual")
         assert received == [(self.TASK_ID, "manual", None)]
         assert {"ti_failures", "operator_failures"}.isdisjoint(
             call.args[0] for call in increments.call_args_list
@@ -6954,6 +6982,7 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
                     "triggerer_job": None,
                     "team_name": None,
                     "state_reason": None,
+                    "failure_kind": None,
                     "retry_at": None,
                 }
             ],
@@ -7227,6 +7256,7 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
                             "triggerer_job": None,
                             "team_name": None,
                             "state_reason": None,
+                            "failure_kind": None,
                             "retry_at": None,
                         }
                     ],
@@ -7371,6 +7401,7 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
                     "triggerer_job": None,
                     "team_name": None,
                     "state_reason": None,
+                    "failure_kind": None,
                     "retry_at": None,
                 }
             ],
@@ -7440,6 +7471,7 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
                     "triggerer_job": None,
                     "team_name": None,
                     "state_reason": None,
+                    "failure_kind": None,
                     "retry_at": None,
                 }
             ],
@@ -7556,6 +7588,7 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
                         "triggerer_job": None,
                         "team_name": None,
                         "state_reason": None,
+                        "failure_kind": None,
                         "retry_at": None,
                     }
                 ],
@@ -7646,6 +7679,7 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
                 "triggerer_job": None,
                 "team_name": None,
                 "state_reason": None,
+                "failure_kind": None,
                 "retry_at": None,
             }
 
@@ -7846,6 +7880,7 @@ class TestPatchTaskInstanceDryRun(TestTaskInstanceEndpoint):
                     "triggerer_job": None,
                     "team_name": None,
                     "state_reason": None,
+                    "failure_kind": None,
                     "retry_at": None,
                 }
             ],
@@ -8131,6 +8166,7 @@ class TestPatchTaskInstanceDryRun(TestTaskInstanceEndpoint):
                             "triggerer_job": None,
                             "team_name": None,
                             "state_reason": None,
+                            "failure_kind": None,
                             "retry_at": None,
                         }
                     ],
