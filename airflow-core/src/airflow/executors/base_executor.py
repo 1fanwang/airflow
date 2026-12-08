@@ -30,7 +30,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import pendulum
 
 from airflow._shared.observability.metrics import stats
-from airflow._shared.state import TaskFailureKind as TaskFailureKind  # noqa: TC001 - public re-export
+from airflow._shared.secrets_masker import redact
+from airflow._shared.state import (
+    RETRY_REASON_MAX_LENGTH,
+    TaskFailureKind as TaskFailureKind,
+)
 from airflow.cli.cli_config import DefaultHelpParser
 from airflow.configuration import conf
 from airflow.exceptions import RemovedInAirflow4Warning
@@ -786,6 +790,9 @@ class BaseExecutor(LoggingMixin):
         """
         self.change_state(key=key, state=state_class_for_key(key).FAILED, info=info)
         if failure_kind is not None or reason is not None:
+            if reason is not None:
+                # Mask before truncating: a secret can straddle the column boundary.
+                reason = str(redact(reason))[:RETRY_REASON_MAX_LENGTH]
             self._task_failure_info[key] = failure_kind, reason
 
     def success(self, key: WorkloadKey, info=None) -> None:
@@ -846,6 +853,18 @@ class BaseExecutor(LoggingMixin):
     def get_task_failure_info(self, key: WorkloadKey) -> tuple[TaskFailureKind | None, str | None] | None:
         """Return and clear the failure cause reported for ``key``."""
         return self._task_failure_info.pop(key, None)
+
+    def _requeue_task_event(
+        self,
+        key: TaskInstanceUuid,
+        event: EventBufferValueType,
+        failure_info: tuple[TaskFailureKind | None, str | None] | None,
+    ) -> None:
+        """Return a deferred event and its cause unless a newer event has arrived."""
+        if key not in self.event_buffer:
+            self.event_buffer[key] = event
+            if failure_info is not None:
+                self._task_failure_info[key] = failure_info
 
     def _drain_events_with_task_ids(
         self, dag_ids=None

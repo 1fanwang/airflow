@@ -84,6 +84,7 @@ from airflow.jobs.scheduler_job_runner import (
     SchedulerJobRunner,
     _associate_asset_events_with_dag_run,
 )
+from airflow.listeners import hookimpl
 from airflow.listeners.listener import get_listener_manager
 from airflow.models.asset import (
     AssetActive,
@@ -1012,6 +1013,44 @@ class TestSchedulerJob:
         runner._process_executor_events(executor=executor, session=session)
         assert not executor.event_buffer
 
+    @pytest.mark.parametrize("lock_run", [False, True], ids=["task", "regional-run"])
+    @pytest.mark.parametrize("legacy", [False, True], ids=["uuid", "legacy"])
+    def test_deferred_executor_failure_retains_cause(
+        self, dag_maker: DagMaker, session: Session, lock_run: bool, legacy: bool
+    ) -> None:
+        if session.get_bind().dialect.name == "sqlite":
+            pytest.skip("SQLite has no row locks")
+        with dag_maker(serialized=True, session=session):
+            EmptyOperator(task_id="task", retries=0)
+        dr = dag_maker.create_dagrun()
+        ti = dr.get_task_instance(task_id="task", session=session)
+        assert ti is not None
+        ti.state = TaskInstanceState.QUEUED
+        if lock_run:
+            ti.region_index = 0
+        session.commit()
+
+        key = TaskInstanceUuid(ti.id)
+        executor = MockExecutor(do_update=False)
+        runner = SchedulerJobRunner(job=Job(), executors=[executor])
+        executor._register_task(ti=ti)
+        executor.fail(
+            key=ti.key if legacy else key,
+            info="rejected",
+            failure_kind=TaskFailureKind.INFRA,
+            reason="QueueRejected",
+        )
+        with create_session(scoped=False) as locker:
+            if lock_run:
+                locker.scalar(select(DagRun.id).where(DagRun.id == dr.id).with_for_update())
+            else:
+                locker.scalar(select(TaskInstance.id).where(TaskInstance.id == ti.id).with_for_update())
+            with create_session(scoped=False) as other:
+                runner._process_executor_events(executor=executor, session=other)
+
+        assert executor.event_buffer[key] == (TaskInstanceState.FAILED, "rejected")
+        assert executor.get_task_failure_info(key) == (TaskFailureKind.INFRA, "QueueRejected")
+
     @pytest.mark.parametrize(
         ("region_index", "requeued"),
         [pytest.param(-1, False, id="unmapped"), pytest.param(0, True, id="regional")],
@@ -1777,10 +1816,11 @@ class TestSchedulerJob:
         session.merge(ti1)
         session.commit()
 
-        executor.event_buffer[TaskInstanceUuid(ti1.id)] = State.FAILED, None
+        executor.fail(key=TaskInstanceUuid(ti1.id), reason="QueueRejected")
         self.job_runner._process_executor_events(executor=executor, session=session)
         ti1.refresh_from_db()
         assert ti1.state == State.FAILED
+        assert ti1.retry_reason == "QueueRejected"
 
     @mock.patch("airflow.jobs.scheduler_job_runner.TaskCallbackRequest")
     @mock.patch("airflow._shared.observability.metrics.stats._get_backend")
@@ -12646,73 +12686,83 @@ class TestSchedulerJob:
         assert session.scalar(select(func.count()).select_from(DbCallbackRequest)) == 1
 
     @pytest.mark.parametrize(
-        ("retries", "failure_info", "callback_kind", "expected"),
+        ("retries", "failure_kind", "reason", "uuid_key", "policy_reason"),
         [
-            (1, None, "retry", TaskInstanceState.UP_FOR_RETRY),
-            (0, None, "failure", TaskInstanceState.FAILED),
-            (
-                0,
-                (TaskFailureKind.INFRA, "PreemptionByScheduler"),
-                "failure",
-                TaskInstanceState.FAILED,
-            ),
-            (
-                1,
-                (TaskFailureKind.INFRA, "PreemptionByScheduler"),
-                "retry",
-                TaskInstanceState.UP_FOR_RETRY,
-            ),
+            pytest.param(0, None, None, False, None, id="legacy-unclassified"),
+            pytest.param(1, None, None, True, None, id="uuid-unclassified-retry"),
+            pytest.param(0, TaskFailureKind.INFRA, "QueueRejected", True, None, id="uuid-kind-and-reason"),
+            pytest.param(1, None, "SIGKILL", False, None, id="legacy-reason-only-retry"),
+            pytest.param(0, TaskFailureKind.TIMEOUT, None, False, None, id="legacy-kind-only"),
+            pytest.param(1, None, "WorkerLost", True, "Rate limited", id="keep-worker-reason"),
         ],
     )
     def test_external_kill_sets_callback_type_param(
         self,
-        dag_maker,
-        session,
-        retries,
-        failure_info,
-        callback_kind,
-        expected,
-    ):
-        """External kill should mark callback type based on retry eligibility."""
-        with dag_maker(dag_id=f"ext_kill_{callback_kind}", fileloc="/test_path1/"):
-            if callback_kind == "retry":
-                EmptyOperator(
-                    task_id="t1",
-                    retries=retries,
-                    on_retry_callback=lambda ctx: None,
-                )
-            else:
-                EmptyOperator(
-                    task_id="t1",
-                    retries=retries,
-                    on_failure_callback=lambda ctx: None,
-                )
+        dag_maker: DagMaker,
+        session: Session,
+        listener_manager: Callable[[object], None],
+        retries: int,
+        failure_kind: TaskFailureKind | None,
+        reason: str | None,
+        uuid_key: bool,
+        policy_reason: str | None,
+    ) -> None:
+        received: list[tuple[UUID, int, TaskFailureKind | None, str | None]] = []
+
+        class Listener:
+            @hookimpl
+            def on_task_instance_failed(
+                self, task_instance: TaskInstance, failure_kind: TaskFailureKind | None, reason: str | None
+            ) -> None:
+                received.append((task_instance.id, task_instance.try_number, failure_kind, reason))
+
+        listener_manager(Listener())
+        with dag_maker(dag_id="external_failure", fileloc="/test_path1/"):
+            EmptyOperator(
+                task_id="t1",
+                retries=retries,
+                on_retry_callback=lambda ctx: None,
+                on_failure_callback=lambda ctx: None,
+            )
         dr = dag_maker.create_dagrun(state=DagRunState.RUNNING)
-        ti = dr.get_task_instance(task_id="t1")
+        ti = dr.get_task_instance(task_id="t1", session=session)
+        assert ti is not None
 
         executor = MockExecutor(do_update=False)
-        scheduler_job = Job()
-        self.job_runner = SchedulerJobRunner(scheduler_job, executors=[executor])
-
-        ti.state = State.RUNNING if failure_info is not None else State.QUEUED
-        if failure_info is not None:
-            ti.try_number = 1
-        session.merge(ti)
-        session.commit()
-
-        failure_kind, reason = failure_info or (None, None)
-        executor._register_task(ti)
-        executor.fail(key=ti.key, failure_kind=failure_kind, reason=reason)
+        self.job_runner = SchedulerJobRunner(job=Job(), executors=[executor])
+        ti.state = State.RUNNING if failure_kind is not None else State.QUEUED
+        ti.try_number = 1
+        ti.retry_reason = policy_reason
+        session.flush()
+        attempt = ti.id
+        key = TaskInstanceUuid(attempt) if uuid_key else ti.key
+        executor._register_task(ti=ti)
+        executor.fail(key=key, failure_kind=failure_kind, reason=reason)
 
         self.job_runner._process_executor_events(executor=executor, session=session)
 
-        self.job_runner.executor.callback_sink.send.assert_called()
-        request = self.job_runner.executor.callback_sink.send.call_args[0][0]
+        expected = TaskInstanceState.UP_FOR_RETRY if retries else TaskInstanceState.FAILED
+        assert received == [(attempt, 1, failure_kind, reason)]
+        assert not executor.event_buffer
+        assert executor.get_task_failure_info(key) is None
+        assert executor.callback_sink is not None
+        send_callback = executor.callback_sink.send
+        assert isinstance(send_callback, mock.Mock)
+        send_callback.assert_called_once()
+        assert send_callback.call_args is not None
+        request = send_callback.call_args.args[0]
         assert isinstance(request, TaskCallbackRequest)
         assert request.task_callback_type == expected
+        assert request.context_from_server is not None
         assert request.context_from_server.max_tries == retries
-        assert "failure_kind" not in type(request.context_from_server).model_fields
-        assert "failure_reason" not in type(request.context_from_server).model_fields
+        current = dr.get_task_instance(task_id="t1", session=session)
+        assert current is not None
+        assert (current.state, current.max_tries) == (expected, retries)
+        assert session.scalar(
+            select(TaskInstance.retry_reason)
+            .where(TaskInstance.id == attempt)
+            .execution_options(include_all_attempts=True)
+        ) == (policy_reason or reason)
 
     @pytest.mark.parametrize(
         ("dag_run_bv", "dag_version_bv", "expected_bv"),

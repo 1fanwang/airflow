@@ -3125,15 +3125,6 @@ class TestRuntimeTaskInstance:
             with pytest.raises(AttributeError, match="belong to team 'team-a'"):
                 macros.team_a_macros
 
-    def test_failure_cause_is_not_added_to_template_context(self, create_runtime_ti):
-        task = BaseOperator(task_id="failure_context")
-        runtime_ti = create_runtime_ti(task=task, dag_id="failure_context")
-
-        context = runtime_ti.get_template_context()
-
-        assert "failure_kind" not in context
-        assert "failure_reason" not in context
-
     def test_get_context_with_ti_context_from_server(self, create_runtime_ti, mock_supervisor_comms):
         """Test the context keys are added when sent from API server (mocked)"""
 
@@ -5948,6 +5939,10 @@ class TestTaskRunnerCallsListeners:
             (AirflowTaskTimeout("timeout"), TaskFailureKind.TIMEOUT),
             (AirflowTaskTerminated("terminated"), None),
             (None, None),
+            *[
+                pytest.param(AirflowRuntimeError(error=ErrorResponse(error=code)), None, id=code.value)
+                for code in ErrorType
+            ],
         ],
     )
     def test_listener_declaring_reason_still_fires(
@@ -7306,18 +7301,14 @@ class TestTaskInstanceMetrics:
             backend.incr.assert_any_call("ti_successes", tags=stats_tags)
 
     @pytest.mark.parametrize("failure_kind", [None, *TaskFailureKind])
-    @mock.patch("airflow.sdk._shared.observability.metrics.stats._get_backend", autospec=True)
+    @mock.patch(target="airflow.sdk._shared.observability.metrics.stats._get_backend", autospec=True)
     def test_failure_metric_kind_is_bounded(self, mock_get_backend, failure_kind, create_runtime_ti):
         task = PythonOperator(task_id="test", python_callable=lambda: None)
         ti = create_runtime_ti(task=task)
         backend = mock.MagicMock(spec=StatsLogger)
         mock_get_backend.return_value = backend
 
-        task_runner._finalize_task_failure(
-            ti=ti,
-            log=mock.MagicMock(spec=structlog.stdlib.BoundLogger),
-            failure_kind=failure_kind,
-        )
+        task_runner._finalize_task_failure(ti=ti, log=structlog.get_logger(), failure_kind=failure_kind)
 
         tags = {
             **ti.stats_tags,

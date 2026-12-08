@@ -2625,11 +2625,14 @@ class TestFailureCause:
         workload = task_identity_workloads[0]
         key = TaskInstanceUuid(workload.ti.id) if native_key else workload.ti.key
 
-        self._fail_on_ecs(
-            executor=mock_executor,
-            workload=workload,
-            ecs_task=self._stopped_task(stop_code=stop_code, started=started),
-        )
+        with mock.patch.object(
+            mock_executor, "fail", wraps=mock_executor.fail, spec=mock_executor.fail
+        ) as fail:
+            self._fail_on_ecs(
+                executor=mock_executor,
+                workload=workload,
+                ecs_task=self._stopped_task(stop_code=stop_code, started=started),
+            )
 
         assert mock_executor.get_event_buffer()[key][0] == TaskInstanceState.FAILED
         info = mock_executor.get_task_failure_info(key)
@@ -2639,7 +2642,8 @@ class TestFailureCause:
         assert info is not None
         assert info[0] is (TaskFailureKind(failure_kind) if failure_kind else None)
         assert info[1] == stop_code
-        assert isinstance(info[1], reason_type)
+        assert isinstance(fail.call_args.kwargs["reason"], reason_type)
+        assert isinstance(info[1], str)
         assert json.loads(json.dumps({"reason": info[1]})) == {"reason": stop_code}
 
     @pytest.mark.skipif(

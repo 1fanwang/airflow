@@ -357,23 +357,34 @@ These can be useful if your code has extra knowledge about its environment and w
 Failure causes
 --------------
 
-Airflow reports a failure category when the worker or executor can establish the cause:
-``infra``, ``application``, ``timeout``, or ``manual``. Otherwise the category remains unset.
-Failure listeners and scheduler logs can also receive a short producer-owned reason,
-such as Kubernetes ``PreemptionByScheduler``.
+The Task SDK reports ``application`` for a task exception and ``timeout`` for
+``execution_timeout``. Other time limits, such as a sensor's timeout, do not get the
+``timeout`` label. A termination signal or an SDK runtime error has no known category.
+The worker notifies its listeners locally. If the task process cannot stop after
+``execution_timeout`` and its grace period, the supervisor logs ``timeout`` when it
+intervenes. If the process dies from that signal without reporting an outcome and has no
+retry left, the supervisor records ``execution_timeout`` on the failed try. It does not
+send a retry or run listeners on the stopped worker's behalf. Marking a task failed through
+the public API notifies API-side listeners with ``manual``.
 
-Custom executors can report metadata through
-:meth:`~airflow.executors.base_executor.BaseExecutor.fail` while keeping the existing ``info`` argument.
-SDK-observed causes reach worker-side consumers; they are not persisted or sent to the scheduler.
+A custom executor can pass a category and a short reason to
+:meth:`~airflow.executors.base_executor.BaseExecutor.fail`. Executor authors can import
+``TaskFailureKind`` from ``airflow.executors.base_executor``. A provider can publish its
+reason tokens as a ``StrEnum``; core accepts strings and does not infer a category from
+them. For example, a backend can report a killed process without knowing who killed it.
 
-Worker loss, ``SIGKILL``, ``OOMKilled``, and pod deletion do not identify an infrastructure
-failure on their own. Kubernetes ``Evicted`` alone is also ambiguous because workload
-storage-limit violations use the same reason. A documented disruption condition can supply
-the missing evidence. An executor can retain a diagnostic reason while leaving the category unset.
+When the scheduler handles that failure, it records the executor's reason on the ending
+try unless the worker already recorded a reason there. A retry policy runs on the worker;
+it cannot run after the worker is lost. Executor reasons are limited to 500 characters
+after masking registered secrets. The task instance page and the public API's
+``state_reason`` keep the reason on the failed try even after a later try succeeds.
+While a retry is waiting, it also displays the previous try's reason; scheduling the
+next try clears that copy. ``failure_kind`` is not stored on the try.
 
 Tagged metrics backends add a bounded ``failure_kind`` label to ``ti_failures`` and
 ``operator_failures``. An unset cause becomes ``unclassified`` in metrics only; listener
-arguments retain ``None``. Classic StatsD retains aggregate counts but drops these tags.
+arguments retain ``None``. Marking a task failed through the API does not increment either counter.
+Classic StatsD retains aggregate counts but drops these tags.
 
 Classification does not grant attempts, change retry or clear behavior, or add fields to the
 Dag callback context. See :doc:`/administration-and-deployment/listeners` for consuming
