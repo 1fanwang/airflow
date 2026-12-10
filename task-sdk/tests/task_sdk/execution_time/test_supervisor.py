@@ -1805,15 +1805,17 @@ class TestWatchedSubprocess:
         proc.process_log.error.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("stops_on_sigterm", "should_retry", "expected_exit_code"),
+        ("reported_state", "should_retry", "expected_exit_code"),
         [
-            pytest.param(True, False, 0, id="task_reports_state_on_sigterm"),
-            pytest.param(False, False, -signal.SIGKILL, id="task_ignores_sigterm"),
-            pytest.param(False, True, -signal.SIGKILL, id="abrupt-exit-with-retry"),
+            pytest.param(TaskInstanceState.FAILED, False, 0, id="worker-failed"),
+            pytest.param(TaskInstanceState.FAILED, True, 0, id="worker-failed-with-retries-left"),
+            pytest.param(TaskInstanceState.UP_FOR_RETRY, True, 0, id="worker-retry"),
+            pytest.param(None, False, -signal.SIGKILL, id="missing-outcome-no-retry"),
+            pytest.param(None, True, -signal.SIGKILL, id="missing-outcome-with-retry"),
         ],
     )
     def test_execution_timeout_enforced_by_supervisor(
-        self, stops_on_sigterm, should_retry, expected_exit_code, mocker, captured_logs, client_with_ti_start
+        self, reported_state, should_retry, expected_exit_code, mocker, captured_logs, client_with_ti_start
     ):
         mocker.patch("airflow.sdk.execution_time.supervisor.KILLED_TASK_CLEANUP_TIME", 0.3)
         client_with_ti_start.task_instances.start.return_value.should_retry = should_retry
@@ -1827,8 +1829,16 @@ class TestWatchedSubprocess:
             comms._get_response()
 
             def _on_term(signum, frame):
-                if stops_on_sigterm:
-                    comms.send(TaskState(state=TaskInstanceState.FAILED, retry_reason="Worker decision"))
+                if reported_state is not None:
+                    outcome = RetryTask if reported_state == TaskInstanceState.UP_FOR_RETRY else TaskState
+                    comms.send(
+                        outcome(
+                            state=reported_state,
+                            end_date=datetime.now(tz=UTC),
+                            failure_kind="application",
+                            retry_reason="Worker decision",
+                        )
+                    )
                     exit(0)
                 print("Ignoring SIGTERM", file=sys.stderr)
 
@@ -1856,17 +1866,26 @@ class TestWatchedSubprocess:
         started = time.monotonic()
         assert proc.wait() == expected_exit_code
         assert time.monotonic() - started < 10
-        client_with_ti_start.task_instances.retry.assert_not_called()
-        if should_retry:
+        retry_expected = reported_state == TaskInstanceState.UP_FOR_RETRY or (
+            reported_state is None and should_retry
+        )
+        if retry_expected:
             assert proc.final_state == TaskInstanceState.UP_FOR_RETRY
+            report = client_with_ti_start.task_instances.retry
             client_with_ti_start.task_instances.finish.assert_not_called()
         else:
             assert proc.final_state == TaskInstanceState.FAILED
-            finish = client_with_ti_start.task_instances.finish
-            finish.assert_called_once()
-            assert finish.call_args.kwargs["retry_reason"] == (
-                "Worker decision" if stops_on_sigterm else "execution_timeout"
-            )
+            report = client_with_ti_start.task_instances.finish
+            client_with_ti_start.task_instances.retry.assert_not_called()
+        report.assert_called_once()
+        assert report.call_args.kwargs["retry_reason"] == (
+            "Worker decision" if reported_state is not None else "execution_timeout"
+        )
+        assert report.call_args.kwargs["failure_kind"] == (
+            "application" if reported_state is not None else "timeout"
+        )
+        assert proc.wait() == expected_exit_code
+        report.assert_called_once()
 
         assert {
             "event": "Task did not stop before execution_timeout elapsed; terminating process",
@@ -4323,6 +4342,7 @@ class TestHandleRequest:
             rendered_map_index="retrying",
             retry_delay_seconds=37,
             retry_reason="rate limited",
+            failure_kind=None,
         )
         process.client.task_instances.finish.assert_not_called()
 
@@ -4946,8 +4966,9 @@ class TestHandleRequest:
         [
             {"retry_reason": "auth error, do not retry"},
             {"loop_decision": LoopDecisionPayload(stop=False, reason="error 0.2")},
+            {"failure_kind": "infra"},
         ],
-        ids=["retry_reason", "loop_decision"],
+        ids=["retry_reason", "loop_decision", "failure_kind"],
     )
     def test_task_state_extras_forwarded_to_finish(self, watched_subprocess, mocker, extra):
         """Optional TaskState fields must reach the deferred finish() call."""
@@ -4966,7 +4987,7 @@ class TestHandleRequest:
             state=TaskInstanceState.FAILED,
             when=mocker.ANY,
             rendered_map_index=None,
-            **{"retry_reason": None, "loop_decision": None, **extra},
+            **{"retry_reason": None, "loop_decision": None, "failure_kind": None, **extra},
         )
 
     @pytest.mark.parametrize(
@@ -5172,6 +5193,7 @@ class TestInProcessTestSupervisor:
             rendered_map_index=None,
             retry_delay_seconds=None,
             retry_reason=None,
+            failure_kind="application",
         )
         client.task_instances.finish.assert_not_called()
 
@@ -5206,6 +5228,7 @@ class TestInProcessTestSupervisor:
             rendered_map_index=None,
             retry_delay_seconds=None,
             retry_reason=None,
+            failure_kind="application",
         )
         client.task_instances.finish.assert_not_called()
 

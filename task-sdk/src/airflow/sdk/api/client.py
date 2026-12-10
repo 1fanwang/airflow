@@ -73,6 +73,7 @@ from airflow.sdk.api.datamodels._generated import (
     PrevSuccessfulDagRunResponse,
     ResultMessage,
     TaskBreadcrumbsResponse,
+    TaskFailureKind,
     TaskInstanceState,
     TaskStatesResponse,
     TaskStateStorePutBody,
@@ -292,6 +293,7 @@ class TaskInstanceOperations:
         rendered_map_index,
         retry_reason: str | None = None,
         *,
+        failure_kind: TaskFailureKind | None = None,
         pid: int | None = None,
         loop_decision: LoopDecisionPayload | None = None,
     ):
@@ -303,6 +305,7 @@ class TaskInstanceOperations:
             state=TerminalStateNonSuccess(state),
             rendered_map_index=rendered_map_index,
             retry_reason=retry_reason,
+            failure_kind=failure_kind,
         )
         if loop_decision is not None:
             body.loop_decision = loop_decision
@@ -318,6 +321,7 @@ class TaskInstanceOperations:
         rendered_map_index,
         retry_delay_seconds: float | None = None,
         retry_reason: str | None = None,
+        failure_kind: TaskFailureKind | None = None,
     ):
         """Tell the API server that this TI has failed and reached a up_for_retry state."""
         body = TIRetryStatePayload(
@@ -325,6 +329,7 @@ class TaskInstanceOperations:
             rendered_map_index=rendered_map_index,
             retry_delay_seconds=retry_delay_seconds,
             retry_reason=retry_reason,
+            failure_kind=failure_kind,
         )
         self.client.patch(f"task-instances/{id}/state", content=body.model_dump_json())
 

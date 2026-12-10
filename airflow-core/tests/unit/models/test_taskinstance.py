@@ -885,6 +885,7 @@ class TestTaskInstance:
         ti.unixname = "airflow"
         ti.pid = 1234
         ti.queued_dttm = ti.scheduled_dttm = ti.last_heartbeat_at = ti.start_date
+        ti.failure_kind = TaskFailureKind.INFRA
         ti.state = State.UP_FOR_RETRY
         session.flush()
 
@@ -903,6 +904,7 @@ class TestTaskInstance:
         assert successor.queued_dttm is None
         assert successor.scheduled_dttm is None
         assert successor.last_heartbeat_at is None
+        assert successor.failure_kind is None
 
     def test_next_retry_datetime_without_stored_deadline_uses_previous_attempt(self, dag_maker, session):
         with dag_maker():
@@ -991,6 +993,7 @@ class TestTaskInstance:
             ti.executor_config = {"key": "value"}
             ti.max_tries = 3
             ti.retry_reason = "flaky"
+            ti.failure_kind = TaskFailureKind.INFRA
             ti.retry_delay_override = 5.0
             ti.note = "needs a look"
             # Older than the reset, so the test sees both paths stamp the rows they write.
@@ -1055,6 +1058,8 @@ class TestTaskInstance:
             )
             assert len(attempts) == 2
             assert attempts[0]["id"] == before[key]["id"] != attempts[1]["id"]
+            assert attempts[0]["failure_kind"] == TaskFailureKind.INFRA
+            assert attempts[1]["failure_kind"] is None
             changes = []
             for attempt in attempts:
                 note = get_row(note_table, note_table.c.ti_id, attempt["id"])

@@ -362,10 +362,28 @@ The Task SDK reports ``application`` for a task exception and ``timeout`` for
 ``timeout`` label. A termination signal or an SDK runtime error has no known category.
 The worker notifies its listeners locally. If the task process cannot stop after
 ``execution_timeout`` and its grace period, the supervisor logs ``timeout`` when it
-intervenes. If the process dies from that signal without reporting an outcome and has no
-retry left, the supervisor records ``execution_timeout`` on the failed try. It does not
-send a retry or run listeners on the stopped worker's behalf. Marking a task failed through
-the public API notifies API-side listeners with ``manual``.
+intervenes. If the process dies from that signal without reporting an outcome, the
+supervisor reports ``timeout`` and ``execution_timeout`` using the server's existing retry
+eligibility. It preserves any accepted worker outcome and does not run listeners on the
+stopped worker's behalf. Marking a task failed through the public API records ``manual``
+and notifies API-side listeners.
+
+An operator that observes an external workload failure can attach its verified cause to
+the original ``AirflowException`` before raising it. This does not imply that the Airflow
+worker was lost:
+
+.. code-block:: python
+
+    from airflow.sdk.exceptions import TaskFailureKind
+
+    error.failure_kind = TaskFailureKind.INFRA
+    error.failure_reason = "PreemptionByScheduler"
+    raise error
+
+A diagnostic reason with ``failure_kind=None`` leaves the category unknown. Leaving both
+attributes unset preserves the classification above. The exception type and message stay
+unchanged. A retry-policy explanation takes precedence over this diagnostic in
+``state_reason``; worker listeners receive the diagnostic separately through ``reason``.
 
 A custom executor can pass a category and a short reason to
 :meth:`~airflow.executors.base_executor.BaseExecutor.fail`. Executor authors can import
@@ -378,11 +396,31 @@ try unless the worker already recorded a reason there. A retry policy runs on th
 it cannot run after the worker is lost. Executor reasons are limited to 500 characters
 after masking registered secrets. The task instance page and the public API's
 ``state_reason`` keep the reason on the failed try even after a later try succeeds.
+The nullable ``failure_kind`` field also belongs to that try and is available through the
+tries API and the task instance Details page. Existing attempts retain an unknown category
+after migration rather than receiving an inferred one. A new attempt starts without a category.
 While a retry is waiting, it also displays the previous try's reason; scheduling the
-next try clears that copy. ``failure_kind`` is not stored on the try.
+next try clears that copy.
+
+To find failed tries across the Dags you can read, use the public task instance list:
+``GET /api/v2/dags/~/dagRuns/~/taskInstances``. Set ``failed_try_kind`` to ``infra``,
+``application``, ``timeout``, ``manual``, or ``unclassified`` (no recorded kind).
+Supply timezone-aware ``end_date_gte`` (inclusive) and ``end_date_lt`` (exclusive)
+at most seven days apart. For example, a window from ``2026-12-01T00:00:00Z`` to
+``2026-12-02T00:00:00Z`` covers all of December 1 in UTC. Results include current and
+archived failed tries, newest end date first, then descending attempt UUID for ties.
+A later success does not remove a failure or itself match the filter. Without this
+filter the list continues to show only current task instances.
+
+On worker startup, ``ti.previous_failed_try`` is a read-only snapshot with ``id``,
+``try_number``, nullable ``failure_kind``, and masked ``state_reason``. It describes only
+the immediately preceding try of this task in the same Dag run, region and index.
+The first try, a predecessor that succeeded, and an older Execution API all yield
+``None``. Clearing a task does not change this rule. This is diagnostic information,
+not the current attempt's failure or a change to its retry budget.
 
 Tagged metrics backends add a bounded ``failure_kind`` label to ``ti_failures`` and
-``operator_failures``. An unset cause becomes ``unclassified`` in metrics only; listener
+``operator_failures``. An unset cause is labelled ``unclassified`` in metrics; listener
 arguments retain ``None``. Marking a task failed through the API does not increment either counter.
 Classic StatsD retains aggregate counts but drops these tags.
 

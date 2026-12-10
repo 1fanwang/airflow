@@ -28,9 +28,37 @@ from cadwyn import (
     schema,
 )
 
-from airflow.api_fastapi.execution_api.datamodels.taskinstance import TIRunContext, TISuccessStatePayload
+from airflow.api_fastapi.execution_api.datamodels.taskinstance import (
+    TIRetryStatePayload,
+    TIRunContext,
+    TISuccessStatePayload,
+    TITerminalStatePayload,
+)
 from airflow.api_fastapi.execution_api.datamodels.variable import VariablePostBody, VariableResponse
 from airflow.api_fastapi.execution_api.datamodels.xcom import GetXcomFilterParams
+
+
+class AddPreviousFailedTry(VersionChangeWithSideEffects):
+    """Look up the immediately preceding failed attempt for the starting worker."""
+
+    description = __doc__
+    instructions_to_migrate_to_previous_version = (
+        schema(TIRunContext).field("previous_failed_try").didnt_exist,
+    )
+
+    @convert_response_to_previous_version_for(TIRunContext)  # type: ignore[arg-type]
+    def remove_previous_failed_try(response: ResponseInfo) -> None:  # type: ignore[misc]
+        response.body.pop("previous_failed_try", None)
+
+
+class AddTaskFailureKind(VersionChange):
+    """Record the worker-observed category on the ending attempt."""
+
+    description = __doc__
+    instructions_to_migrate_to_previous_version = (
+        schema(TITerminalStatePayload).field("failure_kind").didnt_exist,
+        schema(TIRetryStatePayload).field("failure_kind").didnt_exist,
+    )
 
 
 class AddDagProcessorJobEndpoints(VersionChange):

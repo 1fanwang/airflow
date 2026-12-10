@@ -37,6 +37,7 @@ from opentelemetry import trace
 from sqlalchemy import (
     JSON,
     Boolean,
+    Enum,
     Float,
     ForeignKey,
     ForeignKeyConstraint,
@@ -91,7 +92,7 @@ from airflow._shared.observability.traces import (
     new_dagrun_trace_carrier,
     new_task_run_carrier,
 )
-from airflow._shared.state import RETRY_REASON_MAX_LENGTH
+from airflow._shared.state import RETRY_REASON_MAX_LENGTH, TaskFailureKind
 from airflow._shared.timezones import timezone
 from airflow.assets.manager import asset_manager
 from airflow.configuration import conf
@@ -168,6 +169,7 @@ _PER_ATTEMPT_COLUMNS = (
     "scheduled_dttm",
     "queued_by_job_id",
     "last_heartbeat_at",
+    "failure_kind",
 )
 # Task instances per batch of ``_reset_orphaned_attempts``: its archive UPDATE binds up to 3 parameters
 # per task instance, and SQLite before 3.32 allows 999 per statement.
@@ -183,7 +185,6 @@ if TYPE_CHECKING:
     from sqlalchemy.sql import Update
     from sqlalchemy.sql.elements import ColumnElement
 
-    from airflow._shared.state import TaskFailureKind
     from airflow.api_fastapi.execution_api.datamodels.asset import AssetProfile
     from airflow.models.dag import DagModel
     from airflow.models.dagrun import DagRun
@@ -1297,6 +1298,15 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
     # Read by next_retry_datetime().
     retry_delay_override: Mapped[float | None] = mapped_column(Float, nullable=True)
     retry_reason: Mapped[str | None] = mapped_column(String(RETRY_REASON_MAX_LENGTH), nullable=True)
+    failure_kind: Mapped[TaskFailureKind | None] = mapped_column(
+        Enum(
+            TaskFailureKind,
+            native_enum=False,
+            values_callable=lambda kinds: [kind.value for kind in kinds],
+            length=20,
+        ),
+        nullable=True,
+    )
     # When an UP_FOR_RETRY attempt becomes due; written by the scheduler on its first pass after the
     # attempt is created.
     retry_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
@@ -1305,6 +1315,7 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         Index("ti_dag_state", dag_id, state),
         Index("ti_dag_run", dag_id, run_id),
         Index("ti_state", state),
+        Index("ti_failure_kind_end_date_id", failure_kind, end_date, id),
         Index("ti_state_lkp", dag_id, task_id, run_id, state),
         Index("ti_pool", pool, state, priority_weight),
         Index("ti_trigger_id", trigger_id),
@@ -3003,7 +3014,7 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         if not test_mode:
             ti.refresh_from_db(session=session)
 
-        ti.record_executor_failure_reason(reason)
+        ti.record_executor_failure_reason(reason, failure_kind=failure_kind)
         ti.end_date = timezone.utcnow()
         ti.set_duration()
 
@@ -3049,9 +3060,13 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
 
         return ti
 
-    def record_executor_failure_reason(self, reason: str | None) -> None:
+    def record_executor_failure_reason(
+        self, reason: str | None, *, failure_kind: TaskFailureKind | None = None
+    ) -> None:
         if reason is not None and self.retry_reason is None:
             self.retry_reason = reason[:RETRY_REASON_MAX_LENGTH]
+        if failure_kind is not None and self.failure_kind is None:
+            self.failure_kind = failure_kind
 
     def notify_failure(
         self,
