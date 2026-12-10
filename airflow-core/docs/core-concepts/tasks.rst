@@ -399,37 +399,36 @@ An infrastructure interruption can use up a retry meant for an application failu
 Spark task with ``retries=1`` whose first attempt is preempted has no retry left when its second
 attempt fails in Spark. Administrators can set :ref:`config:core__max_infra_retries` to give each task
 instance extra attempts for confirmed infrastructure failures instead of raising ``retries`` for every
-kind of failure. The default, ``0``, disables infrastructure retries. There is no Dag or task setting,
-and tasks with ``retries=0`` also receive them.
-
-Only a failure that the executor reports as ``infra`` (see `Failure causes`_) for a ``RUNNING`` attempt
-qualifies. Application failures, timeouts, manual failures, unknown causes, worker loss without a
-confirmed cause, missed heartbeats and failures before the task starts do not. When the scheduler grants
-an infrastructure retry, it adds one to the task instance's ``max_tries`` and sets it to ``up_for_retry``.
-The next attempt follows the usual retry delay and backoff, ``on_retry_callback`` and retry emails fire,
-and failure listeners receive the attempt that failed. When the scheduler refuses, ordinary retry
-handling decides as before.
-
-The reason saved on a failed try does not say whether the scheduler granted a replacement. To estimate
-how much of the limit is used, the scheduler compares the retry limits and the current try number:
+kind of failure. The default cap, ``0``, disables all grants. A positive cap applies **only** to tasks
+whose author sets ``allow_infra_retries=True`` on the operator or in the Dag's ``default_args``.
+Setting ``False`` on a task overrides a Dag-wide opt-in. A task without that setting, including one
+serialized before this feature, gets only ordinary retries. Opt in only if repeating an interrupted
+task is safe: its worker may already have produced side effects.
 
 .. code-block:: python
 
-    max((max_tries or 0) - (retries or 0), try_number - 1, 0)
+    @task(retries=0, allow_infra_retries=True)
+    def refresh_cache(): ...
 
-It grants an infrastructure retry only while this value is below ``max_infra_retries``. The first term
-counts retry allowance already added beyond ``retries`` and the second counts all earlier attempts, so
-ordinary attempts, clears and edits to ``retries`` count against the limit, and neither a scheduler
-restart nor a clear resets it. Raising ``retries`` can make a later attempt eligible again after a
-refusal, but once ``try_number - 1`` reaches the limit, neither clears nor ``retries`` edits restore it.
+An executor that can confirm infrastructure disrupted **the Airflow worker** reports its attempt UUID
+and the ``queued_dttm`` it captured from the dispatched workload
+with :meth:`~airflow.executors.base_executor.BaseExecutor.fail_for_worker_disruption`. Do not use this
+for an operator's remote job or for an unexplained worker exit. A failure category or reason alone,
+a missed heartbeat, a pre-start failure, or a stale report cannot grant another try.
 
-With ``retries=1`` and ``max_infra_retries = 1``, a preemption of attempt 1 raises ``max_tries`` from 1
-to 2. Attempt 2 replaces the interrupted attempt, and if attempt 2 fails in the application, the
-ordinary retry still runs as attempt 3.
+The scheduler records the interrupted UUID, increases ``max_tries`` by one and allocates a new,
+numbered try in one transaction. Retry delay, backoff, callbacks and emails follow the ordinary
+retry path; failure listeners and callback requests identify the interrupted attempt. Without a grant,
+ordinary retry eligibility is unchanged.
 
-The ``ti_infra_retry_granted`` and ``ti_infra_retry_denied`` counters record the decisions under separate
-names, so classic StatsD, which drops tags, can tell them apart. Neither increments when the limit is
-``0`` or the failure is not a confirmed infrastructure failure of a running attempt.
+Only recorded grants count. With three ordinary retries and a cap of one, the first confirmed
+disruption on try 4 can therefore grant try 5. Restarting the scheduler, clearing the task or changing
+``retries`` does not restore a spent slot. Each mapped slot or loop iteration has its own budget within
+the Dag run. Deleting the Dag run deletes its grants. Historical failures are not backfilled.
+
+``ti_infra_retry_granted`` counts committed grants; ``ti_infra_retry_denied`` counts eligible
+interruptions refused because the task exhausted its cap. Neither counts opted-out tasks, disabled
+budgets or stale reports. These counters are best effort; the grant table is the durable record.
 
 .. _concepts:retry-policies:
 

@@ -91,6 +91,8 @@ export interface GeneratedTaskFields {
   readonly waitForDownstream?: boolean;
   /** Maps to the schema key `retries` (schema default `0`). */
   readonly retries?: number;
+  /** Maps to the schema key `allow_infra_retries` (schema default `false`). */
+  readonly allowInfraRetries?: boolean;
   /** Maps to the schema key `queue` (schema default `"default"`). */
   readonly queue?: string;
   /** Maps to the schema key `pool` (schema default `"default_pool"`). */
@@ -190,6 +192,7 @@ export const TASK_SCHEMA_FIELDS = {
   },
   waitForDownstream: { key: "wait_for_downstream", type: "boolean", default: false },
   retries: { key: "retries", type: "number", default: 0 },
+  allowInfraRetries: { key: "allow_infra_retries", type: "boolean", default: false },
   queue: { key: "queue", type: "string", default: "default" },
   pool: { key: "pool", type: "string", default: "default_pool" },
   poolSlots: { key: "pool_slots", type: "number", default: 1 },

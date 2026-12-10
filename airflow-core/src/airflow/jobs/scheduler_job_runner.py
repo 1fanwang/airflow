@@ -59,6 +59,7 @@ from sqlalchemy.sql import expression
 
 from airflow import settings
 from airflow._shared.observability.metrics import stats
+from airflow._shared.state import TaskFailureKind
 from airflow._shared.timezones import timezone
 from airflow.api_fastapi.execution_api.datamodels.taskinstance import (
     DagRun as DRDataModel,
@@ -78,7 +79,7 @@ from airflow.dag_processing.maintenance import cleanup_processor_metadata
 from airflow.exceptions import DagNotFound, ParamValidationError, TaskNotFound, UnknownExecutorException
 from airflow.executors import workloads
 from airflow.executors.executor_loader import ExecutorLoader
-from airflow.executors.workloads.types import TaskInstanceUuid
+from airflow.executors.workloads.types import TaskInstanceUuid, WorkerDisruption
 from airflow.jobs.asset_partition_warnings import AssetPartitionWaitMonitor
 from airflow.jobs.base_job_runner import BaseJobRunner
 from airflow.jobs.job import EXECUTOR_JOB_TYPE, HealthCheckResult, Job, JobState, perform_heartbeat
@@ -122,7 +123,7 @@ from airflow.models.log import resolve_team_name
 from airflow.models.pool import normalize_pool_name_for_stats
 from airflow.models.serialized_dag import SerializedDagModel
 from airflow.models.task_coordinates import LOOP_GATE_OPERATOR, TaskCoordinateResolver
-from airflow.models.taskinstance import TaskInstance
+from airflow.models.taskinstance import TaskInfraRetryGrant, TaskInstance
 from airflow.models.team import JobTeam, Team
 from airflow.models.trigger import TRIGGER_FAIL_REPR, Trigger, TriggerFailureReason, handle_event_submit
 from airflow.observability.metrics import stats_utils
@@ -160,7 +161,6 @@ if TYPE_CHECKING:
     from sqlalchemy.sql.selectable import Subquery
 
     from airflow._shared.logging.types import Logger
-    from airflow._shared.state import TaskFailureKind
     from airflow.executors.base_executor import BaseExecutor
     from airflow.executors.executor_utils import ExecutorName
     from airflow.executors.workloads.types import SchedulerWorkload, WorkloadKey
@@ -1632,9 +1632,10 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             if filter_for_tis is None:
                 return []
 
+            queued_dttm = timezone.utcnow()
             queued_values: dict[str, Any] = {
                 "state": TaskInstanceState.QUEUED,
-                "queued_dttm": timezone.utcnow(),
+                "queued_dttm": queued_dttm,
                 "queued_by_job_id": self.job.id,
             }
 
@@ -1677,8 +1678,9 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             else:
                 session.execute(queued_update)
 
-        for ti in executable_tis:
-            make_transient(ti)
+            for ti in executable_tis:
+                make_transient(ti)
+                ti.queued_dttm = queued_dttm
         return executable_tis
 
     def _enqueue_task_instances_with_queued_state(
@@ -2235,7 +2237,10 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             )
         ).all()
         locked_runs: set[tuple[str, str]] = set()
-        if regional_runs := {(dag_id, run_id) for _, dag_id, run_id, regional in candidates if regional}:
+        regional_by_id = {
+            ti_id: (dag_id, run_id) for ti_id, dag_id, run_id, regional in candidates if regional
+        }
+        if regional_runs := set(regional_by_id.values()):
             run_query = (
                 select(DagRun.dag_id, DagRun.run_id)
                 .where(tuple_(DagRun.dag_id, DagRun.run_id).in_(regional_runs))
@@ -2277,10 +2282,34 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         # row lock this entire set of taskinstances to make sure the scheduler doesn't fail when we have
         # multi-schedulers
         locked_query = with_row_locks(query, of=TI, session=session, skip_locked=True)
-        tis: Iterator[TI] = session.scalars(locked_query.execution_options(populate_existing=True))
-        infra_retries_enabled: bool = conf.getint("core", "max_infra_retries") > 0
-        for ti in tis:
-            buffer_key = TaskInstanceUuid(ti.id)
+        locked_transaction = session.get_transaction()
+        for locked_ti, attempt_id in session.execute(
+            locked_query.add_columns(TI.id).execution_options(populate_existing=True)
+        ):
+            buffer_key = TaskInstanceUuid(attempt_id)
+            if (
+                isinstance(event_buffer[buffer_key][1], WorkerDisruption)
+                or session.get_transaction() is not locked_transaction
+            ):
+                # The batch locks are optional and handle_failure can release them. A grant must
+                # always lock its current row, after its Dag run lock for regional work.
+                if regional_run := regional_by_id.get(attempt_id):
+                    run_lock = select(DagRun.id).where(
+                        DagRun.dag_id == regional_run[0], DagRun.run_id == regional_run[1]
+                    )
+                    if session.scalar(run_lock.with_for_update(of=DagRun)) is None:
+                        continue
+                current = session.scalar(
+                    select(TI)
+                    .where(TI.id == attempt_id, TI.working_set.is_(True))
+                    .with_for_update(of=TI)
+                    .execution_options(populate_existing=True)
+                )
+                if current is None:
+                    continue
+                ti = current
+            else:
+                ti = locked_ti
             try_number = ti.try_number
             state, info = event_buffer.pop(buffer_key)
             failure_info = failure_info_by_key.pop(buffer_key, None)
@@ -2288,19 +2317,17 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             failure_kind: TaskFailureKind | None = failure_info[0]
             reason: str | None = failure_info[1]
 
+            if isinstance(info, WorkerDisruption) and (
+                info.attempt != buffer_key or ti.queued_dttm is None or info.queued_dttm != ti.queued_dttm
+            ):
+                # Resuming a deferred task dispatches a new worker under the same attempt UUID.
+                cls.logger().info("Discarding disruption report for a superseded dispatch of %s", buffer_key)
+                continue
+
             if state in (TaskInstanceState.QUEUED, TaskInstanceState.RUNNING):
                 ti.external_executor_id = info
                 cls.logger().info("Setting external_executor_id for %s to %s", ti, info)
                 continue
-
-            if infra_retries_enabled and ti.state in (
-                TaskInstanceState.SCHEDULED,
-                TaskInstanceState.QUEUED,
-                TaskInstanceState.RUNNING,
-            ):
-                # The infrastructure retry decision needs the current row, but handling an earlier
-                # failure in this batch commits and releases the row locks taken above.
-                ti.refresh_from_db(session=session, lock_for_update=True)
 
             msg = (
                 "TaskInstance Finished: dag_id=%s, task_id=%s, run_id=%s, %s, ti_id=%s, "
@@ -2399,7 +2426,9 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     "Learn more: https://airflow.apache.org/docs/apache-airflow/stable/troubleshooting.html#task-state-changed-externally"
                     % (executor, ti, state, ti.state)
                 )
-                if info is not None:
+                if isinstance(info, WorkerDisruption):
+                    msg += f" Worker disruption: {reason}"
+                elif info is not None:
                     msg += " Extra info: %s" % info  # noqa: RUF100, UP031, flynt
                 session.add(Log(event="state mismatch", extra=msg, task_instance=ti))
 
@@ -2427,23 +2456,37 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     ti.set_state(state, session=session)
                     continue
                 ti.task = task
-                # Requests sent after handle_failure() would miss its commit, so take its decision
-                # from the same locked row here.
-                infra_retry: bool = bool(ti.get_infra_retry_decision(failure_kind=failure_kind))
+                has_callback = task.has_on_retry_callback or task.has_on_failure_callback
+                send_email = task.email and (task.email_on_failure or task.email_on_retry)
+                if (has_callback or send_email) and not _ensure_ti_has_dag_version_id(
+                    ti, session, cls.logger()
+                ):
+                    continue
+
+                infra_retry: bool | None = None
+                if (
+                    state == TaskInstanceState.FAILED
+                    and failure_kind == TaskFailureKind.INFRA
+                    and isinstance(info, WorkerDisruption)
+                    and ti.state == TaskInstanceState.RUNNING
+                    and ti.last_heartbeat_at is not None
+                    and try_number > 0
+                    and not ti.test_mode
+                    and task.allow_infra_retries is True
+                    and (limit := conf.getint("core", "max_infra_retries")) > 0
+                ):
+                    infra_retry = TaskInfraRetryGrant.record_if_available(ti, limit=limit, session=session)
                 next_state: TaskInstanceState = (
                     TaskInstanceState.UP_FOR_RETRY
                     if infra_retry or ti.is_eligible_to_retry()
                     else TaskInstanceState.FAILED
                 )
-                next_max_tries: int = ti.max_tries + int(infra_retry)
-                if task.has_on_retry_callback or task.has_on_failure_callback:
+                next_max_tries: int = ti.max_tries + int(infra_retry is True)
+                if has_callback:
                     # Only log the error/extra info here, since the `ti.handle_failure()` path will log it
                     # too, which would lead to double logging
                     cls.logger().error(msg)
                     _bundle_name, _bundle_version, _version_data = _resolve_ti_callback_bundle_info(ti)
-                    # Backfill dag_version_id for legacy tasks (Pydantic requires uuid.UUID).
-                    if not _ensure_ti_has_dag_version_id(ti, session, cls.logger()):
-                        continue
                     request = TaskCallbackRequest(
                         filepath=ti.dag_model.relative_fileloc or "",
                         bundle_name=_bundle_name,
@@ -2465,7 +2508,7 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     executor.send_callback(request)
 
                 # Send email notification request to DAG processor via DB
-                if task.email and (task.email_on_failure or task.email_on_retry):
+                if send_email:
                     cls.logger().info(
                         "Sending email request for task %s to DAG Processor",
                         ti,
@@ -2473,9 +2516,6 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     _email_bundle_name, _email_bundle_version, _email_version_data = (
                         _resolve_ti_callback_bundle_info(ti)
                     )
-                    # Backfill dag_version_id for legacy tasks (Pydantic requires uuid.UUID).
-                    if not _ensure_ti_has_dag_version_id(ti, session, cls.logger()):
-                        continue
                     email_request = EmailRequest(
                         filepath=ti.dag_model.relative_fileloc or "",
                         bundle_name=_email_bundle_name,
@@ -2496,13 +2536,20 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     )
                     executor.send_callback(email_request)
 
-                # Update task state - emails are handled by DAG processor now
+                decision_tags = ti.stats_tags if infra_retry is not None else None
                 ti.handle_failure(
                     error=msg,
                     session=session,
                     failure_kind=failure_kind,
                     reason=reason,
+                    infra_retry_granted=infra_retry is True,
                 )
+                # Only report committed decisions. On a rollback neither the ledger nor this counter moves.
+                if decision_tags is not None:
+                    stats.incr(
+                        "ti_infra_retry_granted" if infra_retry else "ti_infra_retry_denied",
+                        tags=decision_tags,
+                    )
 
         unprocessed_keys = [key for key in tis_with_right_state if key in event_buffer]
         if unprocessed_keys:

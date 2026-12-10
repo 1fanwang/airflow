@@ -1140,6 +1140,14 @@ class OperatorSerialization(DAGNode, BaseSerialization):
         done in ``set_task_dag_references`` instead, which is called after the
         DAG is hydrated.
         """
+        # A client-wide default is not task author consent. Dag default_args, unlike
+        # client defaults, are resolved into each task by the SDK before serialization.
+        if client_defaults and "allow_infra_retries" in (defaults := client_defaults.get("tasks", {})):
+            client_defaults = {
+                **client_defaults,
+                "tasks": {k: v for k, v in defaults.items() if k != "allow_infra_retries"},
+            }
+
         # Apply defaults by merging them into encoded_op BEFORE main deserialization
         encoded_op = cls._apply_defaults_to_encoded_op(encoded_op, client_defaults)
 

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, TypeAlias
 from uuid import UUID
 
@@ -37,6 +38,14 @@ class TaskInstanceUuid:
 
     def __str__(self) -> str:
         return str(self.id)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerDisruption:
+    """Executor attestation of infrastructure loss of this worker, not of its operator's workload."""
+
+    attempt: TaskInstanceUuid
+    queued_dttm: datetime
 
 
 # Type aliases for workload keys and states (used by executor layer)

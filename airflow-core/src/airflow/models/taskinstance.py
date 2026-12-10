@@ -37,6 +37,7 @@ from opentelemetry import trace
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     Float,
     ForeignKey,
     ForeignKeyConstraint,
@@ -91,7 +92,7 @@ from airflow._shared.observability.traces import (
     new_dagrun_trace_carrier,
     new_task_run_carrier,
 )
-from airflow._shared.state import RETRY_REASON_MAX_LENGTH, TaskFailureKind
+from airflow._shared.state import RETRY_REASON_MAX_LENGTH
 from airflow._shared.timezones import timezone
 from airflow.assets.manager import asset_manager
 from airflow.configuration import conf
@@ -183,6 +184,7 @@ if TYPE_CHECKING:
     from sqlalchemy.sql import Update
     from sqlalchemy.sql.elements import ColumnElement
 
+    from airflow._shared.state import TaskFailureKind
     from airflow.api_fastapi.execution_api.datamodels.asset import AssetProfile
     from airflow.models.dag import DagModel
     from airflow.models.dagrun import DagRun
@@ -1167,6 +1169,44 @@ class LegacyTaskDataOwner(Base):
         ),
         Index("idx_legacy_task_data_owner_ti", "task_instance_id"),
     )
+
+
+class TaskInfraRetryGrant(Base):
+    """A spent replacement slot; its lifetime is the Dag run, not the attempt or region."""
+
+    __tablename__ = "task_infra_retry_grant"
+
+    attempt_id: Mapped[UUID] = mapped_column(Uuid(), primary_key=True)
+    dag_run_id: Mapped[int] = mapped_column(ForeignKey("dag_run.id", ondelete="CASCADE"), nullable=False)
+    task_id: Mapped[str] = mapped_column(StringID(), nullable=False)
+    region_id: Mapped[UUID] = mapped_column(CompactUUID(), nullable=False)
+    region_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    grant_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    granted_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=timezone.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "dag_run_id",
+            "task_id",
+            "region_id",
+            "region_index",
+            "grant_number",
+            name="task_infra_retry_grant_scope_uq",
+        ),
+        CheckConstraint("grant_number >= 1", name="positive_grant_number"),
+    )
+
+    @classmethod
+    def record_if_available(cls, ti: TaskInstance, *, limit: int, session: Session) -> bool:
+        """Spend a slot while the scheduler holds the current attempt's row lock."""
+        scope = dict(
+            dag_run_id=ti.dag_run.id, task_id=ti.task_id, region_id=ti.region_id, region_index=ti.region_index
+        )
+        used = session.scalars(select(func.count()).select_from(cls).filter_by(**scope)).one()
+        if used >= limit:
+            return False
+        session.add(cls(attempt_id=ti.id, grant_number=used + 1, **scope))
+        return True
 
 
 class TaskInstance(Base, LoggingMixin, BaseWorkload):
@@ -2985,6 +3025,7 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         fail_fast: bool = False,
         failure_kind: TaskFailureKind | None = None,
         reason: str | None = None,
+        infra_retry_granted: bool = False,
     ) -> TaskInstance:
         """
         Fetch the context needed to handle a failure.
@@ -3032,26 +3073,11 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         # Actual callbacks are handled by the DAG processor, not the scheduler
         task = getattr(ti, "task", None)
 
-        infra_retry: bool | None = ti.get_infra_retry_decision(failure_kind=failure_kind)
-        if infra_retry:
+        if infra_retry_granted:
             ti.max_tries += 1
-            stats.incr("ti_infra_retry_granted", tags=ti.stats_tags)
-            cls.logger().info(
-                "Granting an infrastructure retry to %s; max_tries is now %s (reason: %s)",
-                ti,
-                ti.max_tries,
-                reason,
-            )
-        elif infra_retry is False:
-            stats.incr("ti_infra_retry_denied", tags=ti.stats_tags)
-            cls.logger().info(
-                "Refusing an infrastructure retry to %s: [core] max_infra_retries is reached (reason: %s)",
-                ti,
-                reason,
-            )
 
         allocate_next_try = False
-        if not infra_retry and not ti.is_eligible_to_retry():
+        if not infra_retry_granted and not ti.is_eligible_to_retry():
             ti.state = TaskInstanceState.FAILED
 
             if fail_fast and task and task.dag:
@@ -3105,6 +3131,7 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         session: Session = NEW_SESSION,
         failure_kind: TaskFailureKind | None = None,
         reason: str | None = None,
+        infra_retry_granted: bool = False,
     ) -> TaskInstance:
         """
         Handle Failure for a task instance.
@@ -3132,6 +3159,7 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
             fail_fast=fail_fast,
             failure_kind=failure_kind,
             reason=reason,
+            infra_retry_granted=infra_retry_granted,
         )
 
         _log_state(task_instance=ti)
@@ -3155,23 +3183,6 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
             assert self.task.retries
 
         return bool(self.task.retries and self.try_number <= self.max_tries)
-
-    def get_infra_retry_decision(self, failure_kind: TaskFailureKind | None) -> bool | None:
-        """
-        Decide whether ``[core] max_infra_retries`` allows another attempt after this failure.
-
-        Estimate prior grants from retry limits and the try number. Return ``None`` when the policy
-        is disabled or the report does not describe an infrastructure failure of a running attempt.
-        """
-        if failure_kind != TaskFailureKind.INFRA or self.task is None:
-            return None
-        if self.state != TaskInstanceState.RUNNING or self.try_number < 1:
-            return None
-        max_infra_retries: int = conf.getint("core", "max_infra_retries")
-        if max_infra_retries <= 0:
-            return None
-        used: int = max((self.max_tries or 0) - (self.task.retries or 0), self.try_number - 1, 0)
-        return used < max_infra_retries
 
     def set_duration(self) -> None:
         """Set task instance duration."""

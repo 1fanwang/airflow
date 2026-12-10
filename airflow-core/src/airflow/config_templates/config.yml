@@ -365,11 +365,9 @@ core:
       default: "0"
     max_infra_retries:
       description: |
-        The maximum number of extra attempts a task instance can receive when its executor reports a
-        confirmed infrastructure failure of a running attempt, such as a Kubernetes preemption. These
-        attempts do not use up the task's ``retries``, and tasks with ``retries=0`` also receive them.
-        ``0`` disables infrastructure retries. The scheduler estimates the allowance already used as
-        ``max(max_tries - retries, try_number - 1, 0)``: ordinary attempts and clears count against it.
+        Maximum numbered replacement attempts per task instance in a Dag run after executor-confirmed
+        worker disruption. A task must opt in with ``allow_infra_retries=True``, even if it has ordinary
+        retries. ``0`` disables all grants. Only actual grants count; a manual clear does not refund them.
       version_added: 3.5.0
       type: integer
       example: ~
