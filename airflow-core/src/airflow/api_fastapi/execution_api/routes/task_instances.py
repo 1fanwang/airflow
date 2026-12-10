@@ -59,6 +59,7 @@ from airflow.api_fastapi.execution_api.datamodels.task_arg_binding import get_ar
 from airflow.api_fastapi.execution_api.datamodels.taskinstance import (
     DagRunNoteUpdatePayload,
     InactiveAssetsResponse,
+    PreviousFailedTry,
     PreviousTIResponse,
     PrevSuccessfulDagRunResponse,
     TaskBreadcrumbsResponse,
@@ -96,6 +97,7 @@ from airflow.api_fastapi.execution_api.services.task_instances import (
     get_task,
 )
 from airflow.api_fastapi.execution_api.versions.v2026_10_30 import IdentifyArchivedTaskStateUpdates
+from airflow.api_fastapi.execution_api.versions.v2027_02_28 import AddPreviousFailedTry
 from airflow.configuration import conf
 from airflow.exceptions import InvalidPartitionKeyError, TaskNotFound
 from airflow.models.asset import AssetActive, AssetEvent
@@ -373,6 +375,25 @@ def ti_run(
             should_retry=_is_eligible_to_retry(previous_state, ti.try_number, ti.max_tries),
             multi_team=conf.getboolean("core", "multi_team"),
         )
+        if AddPreviousFailedTry.is_applied:
+            previous = None
+            if ti.try_number > 1:
+                previous = session.execute(
+                    select(TI.id, TI.try_number, TI.failure_kind, TI.retry_reason.label("state_reason"))
+                    .where(
+                        TI.dag_id == ti.dag_id,
+                        TI.run_id == ti.run_id,
+                        TI.task_id == ti.task_id,
+                        TI.region_id == ti.region_id,
+                        TI.region_index == ti.region_index,
+                        TI.try_number == ti.try_number - 1,
+                        TI.state == TaskInstanceState.FAILED,
+                    )
+                    .execution_options(include_all_attempts=True)
+                ).one_or_none()
+            context.previous_failed_try = (
+                PreviousFailedTry.model_validate(previous) if previous is not None else None
+            )
         if ti.region_id != SENTINEL_REGION_ID:
             resolver = TaskCoordinateResolver(dag_bag, session)
             task = resolver.get_task(ti.dag_id, ti.run_id, ti.task_id, dag_version_id=ti.dag_version_id)

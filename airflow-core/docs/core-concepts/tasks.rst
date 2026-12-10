@@ -402,8 +402,25 @@ after migration rather than receiving an inferred one. A new attempt starts with
 While a retry is waiting, it also displays the previous try's reason; scheduling the
 next try clears that copy.
 
+To find failed tries across the Dags you can read, use the public task instance list:
+``GET /api/v2/dags/~/dagRuns/~/taskInstances``. Set ``failed_try_kind`` to ``infra``,
+``application``, ``timeout``, ``manual``, or ``unclassified`` (no recorded kind).
+Supply timezone-aware ``end_date_gte`` (inclusive) and ``end_date_lt`` (exclusive)
+at most seven days apart. For example, a window from ``2026-12-01T00:00:00Z`` to
+``2026-12-02T00:00:00Z`` covers all of December 1 in UTC. Results include current and
+archived failed tries, newest end date first, then descending attempt UUID for ties.
+A later success does not remove a failure or itself match the filter. Without this
+filter the list continues to show only current task instances.
+
+On worker startup, ``ti.previous_failed_try`` is a read-only snapshot with ``id``,
+``try_number``, nullable ``failure_kind``, and masked ``state_reason``. It describes only
+the immediately preceding try of this task in the same Dag run, region and index.
+The first try, a predecessor that succeeded, and an older Execution API all yield
+``None``. Clearing a task does not change this rule. This is diagnostic information,
+not the current attempt's failure or a change to its retry budget.
+
 Tagged metrics backends add a bounded ``failure_kind`` label to ``ti_failures`` and
-``operator_failures``. An unset cause becomes ``unclassified`` in metrics only; listener
+``operator_failures``. An unset cause is labelled ``unclassified`` in metrics; listener
 arguments retain ``None``. Marking a task failed through the API does not increment either counter.
 Classic StatsD retains aggregate counts but drops these tags.
 

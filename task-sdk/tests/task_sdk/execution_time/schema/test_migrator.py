@@ -59,6 +59,7 @@ from airflow.sdk.api.datamodels._generated import (
     DagRunState,
     DagRunType,
     LoopContext,
+    PreviousFailedTry,
     PreviousTIResponse,
     TaskInstance,
     TIRunContext,
@@ -637,6 +638,18 @@ class TestRealBundleArgBindingsDowngrade:
         else:
             assert ti["region_id"] == startup_details.ti.region_id
             assert ti["region_index"] == 7
+
+    @pytest.mark.parametrize("version", ["2026-12-01", "2027-02-28"])
+    def test_previous_failed_try_follows_supervisor_version(self, real_migrator, startup_details, version):
+        previous = PreviousFailedTry(
+            id=startup_details.ti.id, try_number=1, failure_kind=None, state_reason="unknown"
+        )
+        startup_details.ti_context.previous_failed_try = previous
+        context = real_migrator.downgrade(startup_details, version).model_dump()["ti_context"]
+        if version == "2027-02-28":
+            assert context["previous_failed_try"] == previous.model_dump()
+        else:
+            assert "previous_failed_try" not in context
 
     @pytest.mark.parametrize("version", ["2026-06-16", "2026-10-30", "2027-02-28"])
     def test_execution_timeout_follows_supervisor_version(self, real_migrator, startup_details, version):

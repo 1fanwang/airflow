@@ -177,6 +177,7 @@ from airflow.sdk.observability.metrics import stats_utils
 from airflow.sdk.serde import allow_class, iter_pydantic_models
 from airflow.sdk.state import TaskScope
 from airflow.sdk.timezone import coerce_datetime
+from airflow.sdk.types import PreviousFailedTry
 
 if TYPE_CHECKING:
     import jinja2
@@ -305,6 +306,23 @@ class RuntimeTaskInstance(TaskInstance):
         if self._ti_context_from_server is None:
             return None
         return self._ti_context_from_server.expanded_ti_count
+
+    @property
+    def previous_failed_try(self) -> PreviousFailedTry | None:
+        """Failure of the preceding numbered try at this coordinate, if available at startup."""
+        if (
+            self._ti_context_from_server is None
+            or (previous := self._ti_context_from_server.previous_failed_try) is None
+        ):
+            return None
+        return PreviousFailedTry(
+            id=previous.id,
+            try_number=previous.try_number,
+            failure_kind=TaskFailureKind(previous.failure_kind)
+            if previous.failure_kind is not None
+            else None,
+            state_reason=previous.state_reason,
+        )
 
     @property
     def stats_tags(self) -> dict[str, str]:

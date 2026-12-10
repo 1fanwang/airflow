@@ -9364,6 +9364,24 @@ paths:
         schema:
           type: string
           title: Dag Run Id
+      - name: failed_try_kind
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - $ref: '#/components/schemas/TaskFailureKind'
+          - const: unclassified
+            type: string
+          - type: 'null'
+          description: List failed attempts of this kind, including archived tries.
+            Use unclassified for failures with no recorded kind. Requires end_date_gte
+            (inclusive) and end_date_lt (exclusive), at most seven days apart. Defaults
+            to newest end date first.
+          title: Failed Try Kind
+        description: List failed attempts of this kind, including archived tries.
+          Use unclassified for failures with no recorded kind. Requires end_date_gte
+          (inclusive) and end_date_lt (exclusive), at most seven days apart. Defaults
+          to newest end date first.
       - name: region_id
         in: query
         required: false

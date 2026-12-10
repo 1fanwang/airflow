@@ -17,19 +17,18 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, cast
+from typing import Annotated
 from uuid import UUID
 
 from pydantic import (
     AliasPath,
     BeforeValidator,
     Field,
-    field_validator,
 )
 
-from airflow._shared.secrets_masker import redact
 from airflow._shared.state import TaskFailureKind
 from airflow.api_fastapi.common.region import OmitsMissingRegion, RegionId, RegionIndex
+from airflow.api_fastapi.common.types import MaskedStateReason
 from airflow.api_fastapi.core_api.base import BaseModel
 from airflow.api_fastapi.core_api.datamodels.dag_versions import DagVersionResponse
 from airflow.api_fastapi.core_api.datamodels.task_instances import LoopIterationResponse
@@ -74,7 +73,7 @@ class TaskInstanceHistoryResponse(OmitsMissingRegion, BaseModel):
     executor_config: Annotated[str, BeforeValidator(str)]
     dag_version: DagVersionResponse | None
     note: str | None = None
-    state_reason: str | None = Field(
+    state_reason: MaskedStateReason | None = Field(
         default=None,
         validation_alias="retry_reason",
         description="The reason this try ended, when reported by a retry policy, executor, or task supervisor.",
@@ -83,14 +82,6 @@ class TaskInstanceHistoryResponse(OmitsMissingRegion, BaseModel):
         default=None,
         description="When a task instance waiting to be retried becomes due. Only set in the up_for_retry state.",
     )
-
-    @field_validator("state_reason", mode="after")
-    @classmethod
-    def redact_state_reason(cls, v: str | None) -> str | None:
-        # See TaskInstanceResponse.
-        if v is None:
-            return None
-        return cast("str", redact(v))
 
 
 class TaskInstanceHistoryCollectionResponse(BaseModel):

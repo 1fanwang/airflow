@@ -38,7 +38,7 @@ from pydantic.json_schema import SkipJsonSchema
 
 from airflow._shared.state import TaskFailureKind
 from airflow.api_fastapi.common.region import OmitsMissingRegion, RegionId, RegionIndex, _drop_null_default
-from airflow.api_fastapi.common.types import UtcDateTime
+from airflow.api_fastapi.common.types import MaskedStateReason, UtcDateTime
 from airflow.api_fastapi.core_api.base import BaseModel, StrictBaseModel
 from airflow.api_fastapi.execution_api.datamodels.asset import AssetProfile
 from airflow.api_fastapi.execution_api.datamodels.connection import ConnectionResponse
@@ -495,6 +495,15 @@ class LoopContext(BaseModel):
     """The first iteration ``region_id`` holds. Absent for the original region, which holds them from 1."""
 
 
+class PreviousFailedTry(BaseModel):
+    """The immediately preceding failed attempt at this task coordinate."""
+
+    id: uuid.UUID
+    try_number: int
+    failure_kind: TaskFailureKind | None
+    state_reason: MaskedStateReason | None
+
+
 class TIRunContext(BaseModel):
     """Response schema for TaskInstance run context."""
 
@@ -502,6 +511,9 @@ class TIRunContext(BaseModel):
     """DAG run information for the task instance."""
 
     loop: LoopContext | None = None
+
+    previous_failed_try: PreviousFailedTry | None = None
+    """Previous numbered attempt, only if it failed in this Dag run at this exact task coordinate."""
 
     expanded_ti_count: Annotated[
         SkipJsonSchema[None] | int,

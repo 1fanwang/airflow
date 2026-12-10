@@ -1315,6 +1315,7 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         Index("ti_dag_state", dag_id, state),
         Index("ti_dag_run", dag_id, run_id),
         Index("ti_state", state),
+        Index("ti_failure_kind_end_date_id", failure_kind, end_date, id),
         Index("ti_state_lkp", dag_id, task_id, run_id, state),
         Index("ti_pool", pool, state, priority_weight),
         Index("ti_trigger_id", trigger_id),

@@ -51,6 +51,15 @@ from airflow.sdk.exceptions import ErrorType
 from airflow.sdk.execution_time.comms import ErrorResponse, PutVariable, RetryTask, TaskState
 
 
+class AddPreviousFailedTryToStartupDetails(VersionChange):
+    """Carry the preceding failed attempt in the worker's startup context."""
+
+    description = __doc__
+    instructions_to_migrate_to_previous_version = (
+        schema(TIRunContext).field("previous_failed_try").didnt_exist,
+    )
+
+
 class AddFailureKindToTaskOutcomes(VersionChange):
     """Carry the observed category with failed and retry outcomes."""
 

@@ -1122,6 +1122,17 @@ class LiteralArgBinding(BaseModel):
     from_default: Annotated[bool | None, Field(title="From Default")] = False
 
 
+class PreviousFailedTry(BaseModel):
+    """
+    The immediately preceding failed attempt at this task coordinate.
+    """
+
+    id: Annotated[UUID, Field(title="Id")]
+    try_number: Annotated[int, Field(title="Try Number")]
+    failure_kind: TaskFailureKind | None
+    state_reason: Annotated[str | None, Field(title="State Reason")]
+
+
 class TIRetryStatePayload(BaseModel):
     """
     Schema for updating TaskInstance to up_for_retry.
@@ -1276,6 +1287,7 @@ class TIRunContext(BaseModel):
 
     dag_run: DagRun
     loop: LoopContext | None = None
+    previous_failed_try: PreviousFailedTry | None = None
     expanded_ti_count: Annotated[int | None, Field(title="Expanded Ti Count")] = None
     task_reschedule_count: Annotated[int | None, Field(title="Task Reschedule Count")] = 0
     first_task_reschedule_start_date: Annotated[

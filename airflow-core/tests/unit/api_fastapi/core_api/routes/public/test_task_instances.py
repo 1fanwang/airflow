@@ -1507,6 +1507,97 @@ class TestGetMappedTaskInstances:
 
 
 class TestGetTaskInstances(TestTaskInstanceEndpoint):
+    @pytest.mark.parametrize(
+        ("lower", "upper", "status"),
+        [
+            (None, None, 400),
+            (DEFAULT_DATETIME_STR_1, None, 400),
+            (None, DEFAULT_DATETIME_STR_2, 400),
+            ("", DEFAULT_DATETIME_STR_2, 422),
+            (DEFAULT_DATETIME_STR_1, "", 422),
+            (DEFAULT_DATETIME_STR_1, DEFAULT_DATETIME_STR_1, 400),
+            (DEFAULT_DATETIME_STR_2, DEFAULT_DATETIME_STR_1, 400),
+            (DEFAULT_DATETIME_STR_1, "2020-01-08T00:00:00.000001Z", 400),
+            ("2020-01-01T00:00:00", DEFAULT_DATETIME_STR_2, 400),
+        ],
+    )
+    def test_failed_try_kind_requires_bounded_window(self, test_client, lower, upper, status):
+        params = {"failed_try_kind": "infra"}
+        if lower is not None:
+            params["end_date_gte"] = lower
+        if upper is not None:
+            params["end_date_lt"] = upper
+        assert test_client.get("/dags/~/dagRuns/~/taskInstances", params=params).status_code == status
+
+    @pytest.mark.parametrize("cursor_mode", [False, True], ids=["offset", "cursor"])
+    @mock.patch(
+        "airflow.api_fastapi.auth.managers.base_auth_manager.BaseAuthManager.get_authorized_dag_ids",
+        autospec=True,
+    )
+    def test_failed_try_kind_pages_readable_attempts(
+        self, readable, test_client, dag_maker, session, cursor_mode
+    ):
+        lower = DEFAULT_DATETIME_1
+        upper = lower + timedelta(days=7)
+        attempts = {
+            "recovered": (TaskFailureKind.INFRA, lower),
+            "tied": (TaskFailureKind.INFRA, lower),
+            "newest": (TaskFailureKind.INFRA, upper - timedelta(microseconds=1)),
+            "excluded_upper": (TaskFailureKind.INFRA, upper),
+            "excluded_lower": (TaskFailureKind.INFRA, lower - timedelta(microseconds=1)),
+            "no_end": (TaskFailureKind.INFRA, None),
+            "unknown": (None, lower),
+            "timeout": (TaskFailureKind.TIMEOUT, lower),
+            "manual": (TaskFailureKind.MANUAL, lower),
+            "application": (TaskFailureKind.APPLICATION, lower),
+        }
+        with dag_maker("readable", serialized=True):
+            for name in attempts:
+                MockOperator(task_id=name)
+        tis = {ti.task_id: ti for ti in dag_maker.create_dagrun().get_task_instances(session=session)}
+        for name, (kind, ended) in attempts.items():
+            ti = tis[name]
+            ti.try_number, ti.state, ti.failure_kind, ti.end_date = 1, State.FAILED, kind, ended
+        successor = tis["recovered"].prepare_db_for_next_try(session)
+        successor.state, successor.end_date = State.SUCCESS, lower
+        with dag_maker("not_readable", serialized=True):
+            MockOperator(task_id="hidden")
+        (hidden,) = dag_maker.create_dagrun().get_task_instances(session=session)
+        hidden.state, hidden.failure_kind, hidden.end_date = State.FAILED, TaskFailureKind.INFRA, lower
+        session.commit()
+        readable.return_value = {"readable"}
+
+        url = "/dags/~/dagRuns/~/taskInstances"
+        params = {"end_date_gte": lower.isoformat(), "end_date_lt": upper.isoformat(), "limit": 1}
+        if cursor_mode:
+            params["cursor"] = ""
+        ids = [str(tis["newest"].id), *sorted((str(tis[k].id) for k in ("recovered", "tied")), reverse=True)]
+        for page, expected in enumerate(ids):
+            result = test_client.get(url, params={**params, "failed_try_kind": "infra"})
+            assert result.status_code == 200, result.text
+            body = result.json()
+            assert body["total_entries"] == len(ids)
+            assert [row["id"] for row in body["task_instances"]] == [expected]
+            if cursor_mode:
+                assert bool(body["next_cursor"]) == (page < len(ids) - 1)
+                params["cursor"] = body["next_cursor"]
+            else:
+                params["offset"] = page + 1
+
+        params = {"end_date_gte": lower.isoformat(), "end_date_lt": upper.isoformat()}
+        for value, name in (
+            ("unclassified", "unknown"),
+            ("timeout", "timeout"),
+            ("manual", "manual"),
+            ("application", "application"),
+        ):
+            body = test_client.get(url, params={**params, "failed_try_kind": value}).json()
+            assert body["total_entries"] == 1
+            assert [row["id"] for row in body["task_instances"]] == [str(tis[name].id)]
+        assert test_client.get(url, params={**params, "failed_try_kind": "typo"}).status_code == 422
+        current = test_client.get(url, params={"task_id": "recovered"}).json()
+        assert [row["id"] for row in current["task_instances"]] == [str(successor.id)]
+
     @pytest.mark.parametrize("cursor", [None, ""])
     def test_loop_filter_keeps_prefix_and_mapped_members_before_pagination(
         self, test_client, dag_maker, session, cursor

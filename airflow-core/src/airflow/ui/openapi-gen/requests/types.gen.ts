@@ -5233,6 +5233,10 @@ export type GetTaskInstancesData = {
     endDateLte?: string | null;
     executor?: Array<(string)>;
     /**
+     * List failed attempts of this kind, including archived tries. Use unclassified for failures with no recorded kind. Requires end_date_gte (inclusive) and end_date_lt (exclusive), at most seven days apart. Defaults to newest end date first.
+     */
+    failedTryKind?: TaskFailureKind | "unclassified" | null;
+    /**
      * Narrow ``loop_id`` to a single pass of that loop. Iterations count from one.
      */
     iteration?: number | null;

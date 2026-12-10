@@ -78,6 +78,7 @@ from airflow.sdk.api.datamodels._generated import (
     DagRun,
     DagRunState,
     ExternalClearTargetPayload,
+    PreviousFailedTry,
     PreviousTIResponse,
     TaskFailureKind as APITaskFailureKind,
     TaskInstance,
@@ -3145,6 +3146,23 @@ class TestSerializeOutletEvents:
 
 
 class TestRuntimeTaskInstance:
+    def test_worker_sees_read_only_previous_failed_try(self, create_runtime_ti):
+        ti = create_runtime_ti(task=BaseOperator(task_id="retry"), try_number=2)
+        assert ti.previous_failed_try is None
+        previous = PreviousFailedTry(
+            id=uuid7(), try_number=1, failure_kind=APITaskFailureKind.INFRA, state_reason="preempted"
+        )
+        ti._ti_context_from_server.previous_failed_try = previous
+        snapshot = ti.get_template_context()["ti"].previous_failed_try
+        assert (snapshot.id, snapshot.try_number, snapshot.failure_kind, snapshot.state_reason) == (
+            previous.id,
+            1,
+            TaskFailureKind.INFRA,
+            "preempted",
+        )
+        with pytest.raises(AttributeError):
+            snapshot.state_reason = "replaced"
+
     def test_get_context_without_ti_context_from_server(self, mocked_parse, make_ti_context):
         """Test get_template_context without ti_context_from_server."""
 
