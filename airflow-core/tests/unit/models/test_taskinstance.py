@@ -72,6 +72,7 @@ from airflow.models.pool import Pool
 from airflow.models.renderedtifields import RenderedTaskInstanceFields
 from airflow.models.serialized_dag import SerializedDagModel
 from airflow.models.taskinstance import (
+    TaskInfraRetryGrant,
     TaskInstance,
     TaskInstance as TI,
     TaskInstanceNote,
@@ -6193,6 +6194,42 @@ def test_failure_listener_receives_failed_try_before_rotation(
         assert ti.id == original_id
         assert ti.try_number == 1
         assert ti.external_executor_id == "previous-worker"
+
+
+@conf_vars({("core", "max_infra_retries"): "1"})
+def test_failure_kind_is_not_authority_to_spend_an_infra_retry(dag_maker: DagMaker, session: Session) -> None:
+    with dag_maker(session=session) as dag:
+        EmptyOperator(task_id="task", retries=0, allow_infra_retries=True)
+    ti = dag_maker.create_dagrun().get_task_instance("task", session=session)
+    assert ti is not None
+    ti.task = dag.get_task("task")
+    ti.state = State.RUNNING
+    ti.try_number = 1
+    session.flush()
+    result = ti.handle_failure(
+        error="operator pod disrupted", session=session, failure_kind=TaskFailureKind.INFRA
+    )
+    assert (result.id, result.try_number, result.state, result.max_tries) == (ti.id, 1, State.FAILED, 0)
+
+
+def test_infra_retry_grants_isolate_mapped_slots_and_loop_iterations(loop_run, session):
+    dr, _, _, _, tis, iteration = loop_run
+    attempts = [ti for ti in tis if ti.task_id == "body.process" and iteration(ti) in (2, 3)]
+    assert len(attempts) == 4
+    ids = {ti.id for ti in attempts}
+    for ti in session.scalars(
+        select(TaskInstance).where(TaskInstance.id.in_(ids)).with_for_update(of=TaskInstance)
+    ):
+        assert TaskInfraRetryGrant.record_if_available(ti, limit=1, session=session)
+    session.flush()
+    grants = session.scalars(select(TaskInfraRetryGrant)).all()
+    assert {(g.attempt_id, g.region_id, g.region_index, g.grant_number) for g in grants} == {
+        (ti.id, ti.region_id, ti.region_index, 1) for ti in attempts
+    }
+    session.execute(delete(TaskInstance).where(TaskInstance.id.in_(ids)))
+    assert set(session.scalars(select(TaskInfraRetryGrant.attempt_id))) == ids
+    session.execute(delete(DagRun).where(DagRun.id == dr.id))
+    assert session.scalars(select(TaskInfraRetryGrant.attempt_id)).all() == []
 
 
 def test_archive_decides_from_the_state_committed_after_the_lock(completed_loop, session):

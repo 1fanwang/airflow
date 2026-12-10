@@ -37,6 +37,7 @@ from opentelemetry import trace
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     Float,
     ForeignKey,
     ForeignKeyConstraint,
@@ -1168,6 +1169,44 @@ class LegacyTaskDataOwner(Base):
         ),
         Index("idx_legacy_task_data_owner_ti", "task_instance_id"),
     )
+
+
+class TaskInfraRetryGrant(Base):
+    """A spent replacement slot; its lifetime is the Dag run, not the attempt or region."""
+
+    __tablename__ = "task_infra_retry_grant"
+
+    attempt_id: Mapped[UUID] = mapped_column(Uuid(), primary_key=True)
+    dag_run_id: Mapped[int] = mapped_column(ForeignKey("dag_run.id", ondelete="CASCADE"), nullable=False)
+    task_id: Mapped[str] = mapped_column(StringID(), nullable=False)
+    region_id: Mapped[UUID] = mapped_column(CompactUUID(), nullable=False)
+    region_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    grant_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    granted_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=timezone.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "dag_run_id",
+            "task_id",
+            "region_id",
+            "region_index",
+            "grant_number",
+            name="task_infra_retry_grant_scope_uq",
+        ),
+        CheckConstraint("grant_number >= 1", name="positive_grant_number"),
+    )
+
+    @classmethod
+    def record_if_available(cls, ti: TaskInstance, *, limit: int, session: Session) -> bool:
+        """Spend a slot while the scheduler holds the current attempt's row lock."""
+        scope = dict(
+            dag_run_id=ti.dag_run.id, task_id=ti.task_id, region_id=ti.region_id, region_index=ti.region_index
+        )
+        used = session.scalars(select(func.count()).select_from(cls).filter_by(**scope)).one()
+        if used >= limit:
+            return False
+        session.add(cls(attempt_id=ti.id, grant_number=used + 1, **scope))
+        return True
 
 
 class TaskInstance(Base, LoggingMixin, BaseWorkload):
@@ -2986,6 +3025,7 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         fail_fast: bool = False,
         failure_kind: TaskFailureKind | None = None,
         reason: str | None = None,
+        infra_retry_granted: bool = False,
     ) -> TaskInstance:
         """
         Fetch the context needed to handle a failure.
@@ -3033,8 +3073,11 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         # Actual callbacks are handled by the DAG processor, not the scheduler
         task = getattr(ti, "task", None)
 
+        if infra_retry_granted:
+            ti.max_tries += 1
+
         allocate_next_try = False
-        if not ti.is_eligible_to_retry():
+        if not infra_retry_granted and not ti.is_eligible_to_retry():
             ti.state = TaskInstanceState.FAILED
 
             if fail_fast and task and task.dag:
@@ -3088,6 +3131,7 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         session: Session = NEW_SESSION,
         failure_kind: TaskFailureKind | None = None,
         reason: str | None = None,
+        infra_retry_granted: bool = False,
     ) -> TaskInstance:
         """
         Handle Failure for a task instance.
@@ -3115,6 +3159,7 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
             fail_fast=fail_fast,
             failure_kind=failure_kind,
             reason=reason,
+            infra_retry_granted=infra_retry_granted,
         )
 
         _log_state(task_instance=ti)

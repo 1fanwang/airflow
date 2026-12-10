@@ -117,6 +117,9 @@ type TaskSpec struct {
 	// TaskDisplayName corresponds to the JSON schema field "_task_display_name".
 	TaskDisplayName string
 
+	// AllowInfraRetries corresponds to the JSON schema field "allow_infra_retries".
+	AllowInfraRetries bool
+
 	// DependsOnPast corresponds to the JSON schema field "depends_on_past".
 	DependsOnPast bool
 

@@ -118,7 +118,7 @@ from airflow.models.log import Log, resolve_team_name
 from airflow.models.pool import Pool, PoolStats
 from airflow.models.serialized_dag import SerializedDagModel
 from airflow.models.task_coordinates import TaskCoordinateResolver
-from airflow.models.taskinstance import TaskInstance, clear_task_instances
+from airflow.models.taskinstance import TaskInfraRetryGrant, TaskInstance, clear_task_instances
 from airflow.models.taskinstancekey import TaskInstanceKey
 from airflow.models.team import Team
 from airflow.models.trigger import Trigger
@@ -214,6 +214,8 @@ from unit.listeners import dag_listener
 from unit.models import TEST_DAGS_FOLDER
 
 if TYPE_CHECKING:
+    from pytest_mock import MockerFixture
+
     from tests_common.pytest_plugin import DagMaker
 
 pytestmark = pytest.mark.db_test
@@ -5089,6 +5091,10 @@ class TestSchedulerJob:
         def read_committed_state(ti, **kwargs):
             # A separate connection only sees committed rows, and the same commit releases the lock.
             with create_session(scoped=False) as other_session:
+                assert ti.queued_dttm is not None
+                assert ti.queued_dttm == other_session.scalar(
+                    select(TaskInstance.queued_dttm).where(TaskInstance.id == ti.id)
+                )
                 committed_states.append(
                     other_session.scalar(select(TaskInstance.state).where(TaskInstance.id == ti.id))
                 )
@@ -12763,6 +12769,439 @@ class TestSchedulerJob:
             .where(TaskInstance.id == attempt)
             .execution_options(include_all_attempts=True)
         ) == (policy_reason or reason)
+
+    @pytest.mark.parametrize(
+        (
+            "max_infra_retries",
+            "retries",
+            "consent",
+            "attempt",
+            "confirmed",
+            "expected_state",
+            "expected_max_tries",
+        ),
+        [
+            pytest.param(1, 0, True, 1, True, State.UP_FOR_RETRY, 1, id="zero_ordinary_retries"),
+            pytest.param(1, 1, True, 1, True, State.UP_FOR_RETRY, 2, id="preserve_ordinary_retry"),
+            pytest.param(1, 3, True, 4, True, State.UP_FOR_RETRY, 4, id="first_grant_on_try_four"),
+            pytest.param(0, 0, True, 1, True, State.FAILED, 0, id="disabled"),
+            pytest.param(1, 0, False, 1, True, State.FAILED, 0, id="veto"),
+            pytest.param(1, 1, False, 1, True, State.UP_FOR_RETRY, 1, id="ordinary_only"),
+            pytest.param(1, 0, True, 1, False, State.FAILED, 0, id="kind_without_worker_disruption"),
+        ],
+    )
+    def test_executor_failure_notifications_follow_infra_retry(
+        self,
+        max_infra_retries: int,
+        retries: int,
+        consent: bool,
+        attempt: int,
+        confirmed: bool,
+        expected_state: TaskInstanceState,
+        expected_max_tries: int,
+        dag_maker: DagMaker,
+        session: Session,
+        mocker: MockerFixture,
+    ) -> None:
+        with dag_maker(
+            dag_id="infra_retry_notifications",
+            fileloc="/test_path1/",
+            default_args={"allow_infra_retries": True},
+        ):
+            EmptyOperator(
+                task_id="task",
+                retries=retries,
+                allow_infra_retries=consent,
+                on_retry_callback=lambda context: None,
+                on_failure_callback=lambda context: None,
+                email="test@example.com",
+                email_on_retry=True,
+                email_on_failure=True,
+            )
+        dag_run = dag_maker.create_dagrun(state=DagRunState.RUNNING)
+        ti = dag_run.get_task_instance(task_id="task", session=session)
+        assert ti is not None
+        ti.state = TaskInstanceState.RUNNING
+        ti.try_number = attempt
+        ti.queued_dttm = ti.start_date = ti.last_heartbeat_at = timezone.utcnow()
+        session.commit()
+        failed_id = ti.id
+        received: list[tuple[UUID, int, str | None, int]] = []
+
+        def record_failure(
+            previous_state: TaskInstanceState | None,
+            task_instance: TaskInstance,
+            error: str | BaseException | None,
+            failure_kind: TaskFailureKind | None = None,
+            reason: str | None = None,
+        ) -> None:
+            received.append(
+                (task_instance.id, task_instance.try_number, task_instance.state, task_instance.max_tries)
+            )
+
+        mocker.patch.object(
+            get_listener_manager().hook, "on_task_instance_failed", autospec=True, side_effect=record_failure
+        )
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        executor._register_task(ti)
+        key = TaskInstanceUuid(ti.id)
+        if confirmed:
+            executor.fail_for_worker_disruption(
+                key, queued_dttm=ti.queued_dttm, reason="PreemptionByScheduler"
+            )
+        else:
+            executor.fail(key=key, failure_kind=TaskFailureKind.INFRA, reason="PreemptionByScheduler")
+
+        with conf_vars({("core", "max_infra_retries"): str(max_infra_retries)}):
+            self.job_runner._process_executor_events(executor=executor, session=session)
+
+        assert executor.callback_sink is not None
+        send_callback = executor.callback_sink.send
+        assert isinstance(send_callback, mock.Mock)
+        callback, email = (call.args[0] for call in send_callback.call_args_list)
+        assert isinstance(callback, TaskCallbackRequest)
+        assert isinstance(email, EmailRequest)
+        retrying = expected_state == TaskInstanceState.UP_FOR_RETRY
+        assert (callback.task_callback_type, email.email_type) == (
+            expected_state,
+            "retry" if retrying else "failure",
+        )
+        for request in (callback, email):
+            assert request.context_from_server is not None
+            assert (request.ti.id, request.ti.try_number, request.context_from_server.max_tries) == (
+                failed_id,
+                attempt,
+                expected_max_tries,
+            )
+        assert received == [(failed_id, attempt, expected_state, expected_max_tries)]
+        grants = session.scalars(select(TaskInfraRetryGrant)).all()
+        assert [
+            (g.attempt_id, g.dag_run_id, g.task_id, g.region_id, g.region_index, g.grant_number)
+            for g in grants
+        ] == ([(failed_id, dag_run.id, "task", ti.region_id, -1, 1)] if expected_max_tries > retries else [])
+        current = dag_run.get_task_instance(task_id="task", session=session)
+        assert current is not None
+        assert (current.id != failed_id, current.state, current.max_tries) == (
+            retrying,
+            expected_state,
+            expected_max_tries,
+        )
+
+    @mock.patch("airflow._shared.observability.metrics.stats._get_backend", autospec=True)
+    @conf_vars({("core", "max_infra_retries"): "3"})
+    def test_repeated_infra_failure_event_grants_one_retry(
+        self, mock_get_backend: mock.MagicMock, dag_maker: DagMaker, session: Session
+    ) -> None:
+        backend = mock.MagicMock(spec=StatsLogger)
+        mock_get_backend.return_value = backend
+        with dag_maker(dag_id="infra_retry_repeated_event"):
+            EmptyOperator(task_id="task", retries=0, allow_infra_retries=True)
+        dag_run = dag_maker.create_dagrun(state=DagRunState.RUNNING)
+        ti = dag_run.get_task_instance(task_id="task", session=session)
+        assert ti is not None
+        ti.state = TaskInstanceState.RUNNING
+        ti.try_number = 1
+        ti.queued_dttm = ti.start_date = ti.last_heartbeat_at = timezone.utcnow()
+        session.commit()
+        failed_key = TaskInstanceUuid(ti.id)
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+
+        for _ in range(2):
+            executor.fail_for_worker_disruption(
+                failed_key, queued_dttm=ti.queued_dttm, reason="PreemptionByScheduler"
+            )
+            self.job_runner._process_executor_events(executor=executor, session=session)
+
+        current = dag_run.get_task_instance(task_id="task", session=session)
+        assert current is not None
+        assert (current.try_number, current.state, current.max_tries) == (
+            2,
+            TaskInstanceState.UP_FOR_RETRY,
+            1,
+        )
+        assert [
+            call.args[0] for call in backend.incr.call_args_list if call.args[0].startswith("ti_infra_retry_")
+        ] == ["ti_infra_retry_granted"]
+
+    @conf_vars({("core", "max_infra_retries"): "1"})
+    def test_infra_retry_rejects_stale_dispatch_and_prestart(self, dag_maker, session):
+        with dag_maker(default_args={"allow_infra_retries": True}):
+            EmptyOperator(task_id="task", retries=0)
+        run = dag_maker.create_dagrun()
+        ti = run.get_task_instance("task", session=session)
+        ti.state, ti.try_number = State.RUNNING, 1
+        ti.queued_dttm = ti.start_date = ti.last_heartbeat_at = timezone.utcnow()
+        key, queued = TaskInstanceUuid(ti.id), ti.queued_dttm
+        session.commit()
+        executor = MockExecutor(do_update=False)
+        runner = SchedulerJobRunner(Job(), executors=[executor])
+        executor.fail_for_worker_disruption(
+            key, queued_dttm=queued - timedelta(seconds=1), reason="Preempted"
+        )
+        runner._process_executor_events(executor, session)
+        assert ti.state == State.RUNNING
+        ti.state, ti.start_date, ti.last_heartbeat_at = State.QUEUED, None, None
+        session.commit()
+        executor.fail_for_worker_disruption(key, queued_dttm=queued, reason="Preempted")
+        runner._process_executor_events(executor, session)
+        assert (ti.state, ti.try_number, ti.max_tries) == (State.FAILED, 1, 0)
+        assert session.scalars(select(TaskInfraRetryGrant)).all() == []
+
+    @pytest.fixture
+    def running_grant_attempt(self, dag_maker, session):
+        with dag_maker(dag_id="durable_budget", fileloc="/test_path1/"):
+            EmptyOperator(
+                task_id="task", retries=0, allow_infra_retries=True, on_retry_callback=lambda context: None
+            )
+        run = dag_maker.create_dagrun()
+        ti = run.get_task_instance("task", session=session)
+        ti.try_number, ti.state = 1, State.RUNNING
+        ti.queued_dttm = ti.start_date = ti.last_heartbeat_at = timezone.utcnow()
+        session.commit()
+        return ti
+
+    @pytest.mark.parametrize("after_successor_insert", [False, True])
+    @conf_vars({("core", "max_infra_retries"): "1"})
+    def test_infra_retry_rolls_back_with_successor_and_callback(
+        self, after_successor_insert, running_grant_attempt, session, mocker
+    ):
+        ti = running_grant_attempt
+        key, queued = TaskInstanceUuid(ti.id), ti.queued_dttm
+        executor = MockExecutor(do_update=False)
+        executor.callback_sink = DatabaseCallbackSink()
+        runner = SchedulerJobRunner(Job(), executors=[executor])
+        incr = mocker.patch("airflow.jobs.scheduler_job_runner.stats.incr", autospec=True)
+        allocate = TaskInstance.prepare_db_for_next_try
+        callbacks_before = session.scalar(select(func.count()).select_from(DbCallbackRequest))
+
+        def inject_fault(ti, session):
+            if after_successor_insert:
+                successor = allocate(ti, session)
+                assert successor.try_number == 2
+            session.flush()
+            assert session.get(TaskInfraRetryGrant, key.id).grant_number == 1
+            raise RuntimeError("injected allocation fault")
+
+        fault = mocker.patch.object(
+            TaskInstance, "prepare_db_for_next_try", autospec=True, side_effect=inject_fault
+        )
+        executor.fail_for_worker_disruption(key, queued_dttm=queued, reason="Preempted")
+        with pytest.raises(RuntimeError, match="injected allocation fault"):
+            runner._process_executor_events(executor, session)
+        session.rollback()
+        mocker.stop(fault)
+        assert (ti.working_set, ti.state, ti.max_tries) == (True, State.RUNNING, 0)
+        assert session.get(TaskInfraRetryGrant, key.id) is None
+        assert session.scalars(
+            select(TaskInstance.id).execution_options(include_all_attempts=True)
+        ).all() == [key.id]
+        assert session.scalar(select(func.count()).select_from(DbCallbackRequest)) == callbacks_before
+        assert not [c for c in incr.call_args_list if c.args[0].startswith("ti_infra_retry_")]
+
+        executor.fail_for_worker_disruption(key, queued_dttm=queued, reason="Preempted")
+        runner._process_executor_events(executor, session)
+        assert session.get(TaskInfraRetryGrant, key.id).grant_number == 1
+        assert session.scalar(select(func.count()).select_from(DbCallbackRequest)) == callbacks_before + 1
+        assert [c.args[0] for c in incr.call_args_list if c.args[0].startswith("ti_infra_retry_")] == [
+            "ti_infra_retry_granted"
+        ]
+
+    @pytest.mark.backend("postgres", "mysql")
+    @conf_vars({("core", "max_infra_retries"): "2"})
+    def test_concurrent_infra_retry_deliveries_cannot_both_spend(
+        self, running_grant_attempt, session, mocker
+    ):
+        ti = running_grant_attempt
+        key, queued = TaskInstanceUuid(ti.id), ti.queued_dttm
+        winner, contender = MockExecutor(do_update=False), MockExecutor(do_update=False)
+        for executor in (winner, contender):
+            executor.fail_for_worker_disruption(key, queued_dttm=queued, reason="Preempted")
+        first = SchedulerJobRunner(Job(), executors=[winner])
+        second = SchedulerJobRunner(Job(), executors=[contender])
+        allocate = TaskInstance.prepare_db_for_next_try
+
+        def deliver_while_locked(ti, session):
+            session.flush()
+            with create_session(scoped=False) as other:
+                assert other.get(TaskInfraRetryGrant, key.id) is None
+                second._process_executor_events(contender, other)
+                assert key in contender.event_buffer
+            return allocate(ti, session)
+
+        mocker.patch.object(
+            TaskInstance, "prepare_db_for_next_try", autospec=True, side_effect=deliver_while_locked
+        )
+        first._process_executor_events(winner, session)
+        with create_session(scoped=False) as other:
+            second._process_executor_events(contender, other)
+            assert key not in contender.event_buffer
+            assert other.scalars(select(TaskInfraRetryGrant.attempt_id)).all() == [key.id]
+            assert other.execute(select(TaskInstance.try_number, TaskInstance.max_tries)).all() == [(2, 1)]
+
+    @conf_vars({("core", "max_infra_retries"): "2"})
+    def test_infra_retry_clear_and_restart_do_not_refund(
+        self, running_grant_attempt, dag_maker, session, mocker
+    ):
+        ti = running_grant_attempt
+        run = ti.dag_run
+        original_id = ti.id
+        incr = mocker.patch("airflow.jobs.scheduler_job_runner.stats.incr", autospec=True)
+
+        def interrupt(ti):
+            ti.queued_dttm = ti.start_date = ti.last_heartbeat_at = timezone.utcnow()
+            ti.state = State.RUNNING
+            session.commit()
+            executor = MockExecutor(do_update=False)
+            executor.fail_for_worker_disruption(
+                TaskInstanceUuid(ti.id), queued_dttm=ti.queued_dttm, reason="Preempted"
+            )
+            with create_session(scoped=False) as fresh:
+                SchedulerJobRunner(Job(), executors=[executor])._process_executor_events(executor, fresh)
+            session.expire_all()
+            return run.get_task_instance("task", session=session)
+
+        ti = interrupt(ti)
+        assert (ti.try_number, ti.max_tries) == (2, 1)
+        second_id = ti.id
+        ti = interrupt(ti)
+        assert (ti.try_number, ti.max_tries) == (3, 2)
+        ti = interrupt(ti)
+        assert (ti.state, ti.try_number) == (State.FAILED, 3)
+
+        with dag_maker(dag_id=run.dag_id, fileloc="/test_path1/"):
+            EmptyOperator(task_id="task", retries=3, allow_infra_retries=True)
+        (ti,) = clear_task_instances([ti], session=session, run_on_latest_version=True)
+        assert ti.max_tries == 6
+        ti = interrupt(ti)
+        assert (ti.state, ti.try_number, ti.max_tries) == (State.UP_FOR_RETRY, 5, 6)
+        assert session.execute(
+            select(TaskInfraRetryGrant.attempt_id, TaskInfraRetryGrant.grant_number).order_by(
+                TaskInfraRetryGrant.grant_number
+            )
+        ).all() == [(original_id, 1), (second_id, 2)]
+        assert [c.args[0] for c in incr.call_args_list if c.args[0].startswith("ti_infra_retry_")] == [
+            "ti_infra_retry_granted",
+            "ti_infra_retry_granted",
+            "ti_infra_retry_denied",
+            "ti_infra_retry_denied",
+        ]
+
+    @conf_vars({("core", "max_infra_retries"): "1"})
+    def test_executor_failure_rereads_a_row_released_by_an_earlier_commit(
+        self, dag_maker: DagMaker, session: Session
+    ) -> None:
+        with dag_maker(dag_id="infra_retry_stale_batch", default_args={"allow_infra_retries": True}):
+            EmptyOperator(task_id="first", retries=0)
+            EmptyOperator(task_id="second", retries=0)
+        dag_run = dag_maker.create_dagrun(state=DagRunState.RUNNING)
+        tis = dag_run.get_task_instances(session=session)
+        for ti in tis:
+            ti.state = TaskInstanceState.RUNNING
+            ti.queued_dttm = ti.start_date = ti.last_heartbeat_at = timezone.utcnow()
+            ti.try_number = 1
+        session.commit()
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        for ti in tis:
+            executor._register_task(ti)
+            assert ti.queued_dttm is not None
+            executor.fail_for_worker_disruption(
+                TaskInstanceUuid(ti.id), queued_dttm=ti.queued_dttm, reason="PreemptionByScheduler"
+            )
+        marked_successful: list[str] = []
+
+        def mark_unhandled_task_successful(committed_session: Session) -> None:
+            if marked_successful:
+                return
+            with create_session(scoped=False) as other_session:
+                unhandled = other_session.scalars(
+                    select(TaskInstance).where(
+                        TaskInstance.dag_id == dag_run.dag_id,
+                        TaskInstance.state == TaskInstanceState.RUNNING,
+                    )
+                ).one()
+                unhandled.state = TaskInstanceState.SUCCESS
+                marked_successful.append(unhandled.task_id)
+
+        sa_event.listen(session, "after_commit", mark_unhandled_task_successful)
+        try:
+            self.job_runner._process_executor_events(executor=executor, session=session)
+        finally:
+            sa_event.remove(session, "after_commit", mark_unhandled_task_successful)
+
+        assert len(marked_successful) == 1
+        current = dag_run.get_task_instance(task_id=marked_successful[0], session=session)
+        assert current is not None
+        assert (current.state, current.max_tries) == (TaskInstanceState.SUCCESS, 0)
+
+    @conf_vars({("core", "max_infra_retries"): "1"})
+    def test_executor_events_for_finished_task_instances_reread_no_rows(
+        self, dag_maker: DagMaker, session: Session
+    ) -> None:
+        def count_event_queries(dag_id: str, num_tasks: int) -> int:
+            with dag_maker(dag_id=dag_id, session=session):
+                for index in range(num_tasks):
+                    EmptyOperator(task_id=f"t{index}")
+            dag_run = dag_maker.create_dagrun(state=DagRunState.RUNNING)
+            executor = MockExecutor(do_update=False)
+            self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+            for ti in dag_run.get_task_instances(session=session):
+                ti.state = TaskInstanceState.SUCCESS
+                executor.change_state(key=TaskInstanceUuid(ti.id), state=TaskInstanceState.SUCCESS)
+            session.commit()
+            with count_queries(session=session) as result:
+                self.job_runner._process_executor_events(executor=executor, session=session)
+            return sum(result.values())
+
+        assert count_event_queries(dag_id="finished_one", num_tasks=1) == count_event_queries(
+            dag_id="finished_many", num_tasks=10
+        )
+
+    @pytest.mark.parametrize("failure_kind", [None, TaskFailureKind.INFRA], ids=["unclassified", "infra"])
+    @mock.patch("airflow._shared.observability.metrics.stats._get_backend", autospec=True)
+    def test_executor_failure_with_infra_retries_disabled_adds_no_query(
+        self,
+        mock_get_backend: mock.MagicMock,
+        dag_maker: DagMaker,
+        session: Session,
+        failure_kind: TaskFailureKind | None,
+    ) -> None:
+        backend = mock.MagicMock(spec=StatsLogger)
+        mock_get_backend.return_value = backend
+
+        def fail_running_task(
+            dag_id: str, max_infra_retries: str, kind: TaskFailureKind | None
+        ) -> tuple[int, tuple[str | None, int]]:
+            with conf_vars({("core", "max_infra_retries"): max_infra_retries}):
+                with dag_maker(dag_id=dag_id, session=session):
+                    EmptyOperator(task_id="task", retries=0)
+                dag_run = dag_maker.create_dagrun(state=DagRunState.RUNNING)
+                ti = dag_run.get_task_instance(task_id="task", session=session)
+                assert ti is not None
+                ti.state = TaskInstanceState.RUNNING
+                ti.try_number = 1
+                session.commit()
+                executor = MockExecutor(do_update=False)
+                self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+                executor.fail(key=TaskInstanceUuid(ti.id), failure_kind=kind)
+                with count_queries(session=session) as result:
+                    self.job_runner._process_executor_events(executor=executor, session=session)
+                current = dag_run.get_task_instance(task_id="task", session=session)
+                assert current is not None
+                return sum(result.values()), (current.state, current.max_tries)
+
+        disabled_queries, disabled_outcome = fail_running_task(
+            dag_id="infra_retry_disabled", max_infra_retries="0", kind=failure_kind
+        )
+        enabled_queries, _ = fail_running_task(dag_id="infra_retry_enabled", max_infra_retries="1", kind=None)
+
+        assert disabled_outcome == (TaskInstanceState.FAILED, 0)
+        assert enabled_queries == disabled_queries
+        assert not [
+            call.args[0] for call in backend.incr.call_args_list if call.args[0].startswith("ti_infra_retry_")
+        ]
 
     @pytest.mark.parametrize(
         ("dag_run_bv", "dag_version_bv", "expected_bv"),
