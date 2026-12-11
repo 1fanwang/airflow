@@ -122,6 +122,8 @@ PIP package                                 Version required
 ``azure-keyvault-secrets``                  ``>=4.11.0``
 ``azure-mgmt-datalake-store``               ``>=0.5.0``
 ``azure-mgmt-resource``                     ``>=25.0.0``
+``azure-monitor-ingestion``                 ``>=1.1.0``
+``azure-monitor-query``                     ``>=2.0.0``
 ``azure-search-documents``                  ``>=11.6.0,!=12.0.0``
 ``azure-storage-blob``                      ``>=12.30.0``
 ``azure-mgmt-storage``                      ``>=25.0.0``

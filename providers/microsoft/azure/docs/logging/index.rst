@@ -71,3 +71,96 @@ Setup Steps:
     [2023-07-23, 03:52:47] {taskinstance.py:1144} INFO - Dependencies all met...
 
 **Note** that the path to the remote log file is listed in the second line.
+
+.. _write-logs-azure-monitor:
+
+Reading and writing task logs in Azure Monitor
+----------------------------------------------
+
+On installations with the remote task log IO interface (including Airflow 3.4), Airflow can upload
+completed task logs to an Azure Monitor Logs workspace and read them back in the UI. This uses
+Microsoft Entra authentication, not a workspace shared key. The provider does not create Azure
+resources or send live events as the task runs.
+
+Prepare the workspace
+'''''''''''''''''''''
+
+#. Create an Analytics-plan custom table, for example ``TaskLogs_CL``, in a Log Analytics workspace.
+   Use a separate table for each Airflow deployment so identical task log paths cannot collide.
+#. Create a direct-ingestion Data Collection Rule (DCR) targeting that table. Declare these columns
+   in both the DCR input stream and the table; use the ``source`` transformation without filtering
+   or rewriting any fields:
+
+   =============  ========  ==============================================================
+   Column         Type      Contents
+   =============  ========  ==============================================================
+   TimeGenerated  datetime  UTC upload time
+   LogPath        string    Airflow's rendered relative log path, including the attempt
+   FileHash       string    SHA-256 of the file, used to identify retries and partial uploads
+   Part           long      Zero-based fragment number within that file
+   LogText        string    UTF-8 log text, including original line endings
+   =============  ========  ==============================================================
+
+   Record the workspace **ID** (a GUID, not the resource ID), table name, DCR **immutable ID**,
+   input **stream name**, and the HTTPS **logs ingestion endpoint**. Use the DCR endpoint or the
+   data collection endpoint (DCE) required for Private Link. See Microsoft's
+   `Logs Ingestion API setup <https://learn.microsoft.com/azure/azure-monitor/logs/logs-ingestion-api-overview>`_.
+#. Assign **Monitoring Metrics Publisher** on the DCR to the identity that uploads logs (workers
+   and, if used, triggerers). For the API server's identity, assign **Log Analytics Data Reader**
+   on the workspace with a `granular RBAC condition <https://learn.microsoft.com/azure/azure-monitor/logs/granular-rbac-log-analytics>`_
+   restricting reads to the log table. The writer does not need workspace query permission, and
+   the reader does not need DCR write permission. Neither identity needs resource creation rights.
+
+Configure Airflow
+'''''''''''''''''
+
+Install this Azure provider on the API server and every component that uploads logs. Configure a
+managed identity or workload identity for each using Azure Identity's ``DefaultAzureCredential``.
+This backend targets the Azure public cloud and does not use ``remote_log_conn_id``.
+
+.. code-block:: ini
+
+    [logging]
+    remote_logging = True
+    remote_base_log_folder = azure-monitor://00000000-0000-4000-8000-000000000001/TaskLogs_CL
+    remote_task_handler_kwargs = {"ingestion_endpoint":"https://<logs-ingestion-host>","rule_id":"<DCR-immutable-ID>","stream_name":"Custom-TaskLogs"}
+    logging_config_class = log_config.LOGGING_CONFIG
+    delete_local_logs = False
+
+On Airflow versions whose default logging configuration rejects new URI schemes, supply
+``log_config.py`` on the Python path of all components. If you already maintain a complete logging
+dictionary, keep it and add the two lines below. Otherwise, capture your installation's stock
+dictionary **before enabling remote logging**. For example, run this once in your deployment's
+Airflow environment, in the configuration directory:
+
+.. code-block:: bash
+
+    AIRFLOW__LOGGING__REMOTE_LOGGING=False AIRFLOW__LOGGING__LOGGING_CONFIG_CLASS='' python - <<'PY'
+    from pathlib import Path
+    from pprint import pformat
+    from airflow.config_templates.airflow_local_settings import DEFAULT_LOGGING_CONFIG
+
+    with Path("log_config.py").open("x") as f:
+        print("LOGGING_CONFIG =", pformat(DEFAULT_LOGGING_CONFIG, sort_dicts=False), file=f)
+    PY
+
+Then add this to the generated module:
+
+.. code-block:: python
+
+    from airflow.providers.microsoft.azure.log.azure_monitor import AzureMonitorRemoteLogIO
+
+    REMOTE_TASK_LOG = AzureMonitorRemoteLogIO.from_config()
+
+This preserves the installed task handler, formatters and secret filters. Do not import the stock
+dictionary *at startup* on these versions: the import itself rejects the URI. Regenerate the
+dictionary when upgrading Airflow or changing the logging settings captured in it. Airflow versions
+that accept provider-registered URI schemes can select ``azure-monitor://`` directly without
+``logging_config_class``.
+
+Restart the components and run a task. Once Azure has indexed the upload, select the attempt in
+the task's **Logs** tab. Its source starts with ``azure-monitor://``. An ingestion acknowledgement
+does not mean the rows are queryable yet. Set ``delete_local_logs = True`` only if this delay is
+acceptable: the worker then removes just the uploaded file after all batches succeed. A failed
+upload leaves the local file intact. The workspace table's retention policy governs how far back
+the UI can read after local files are removed.
