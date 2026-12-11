@@ -33,7 +33,7 @@ the worker, and returns the job name for XCom. It does not start an execution.
 .. _howto/operator:AzureContainerAppsCreateOrUpdateJobOperator:
 
 Creating or updating a job
--------------------------
+--------------------------
 
 Supply ``job_definition`` as an Azure job resource dictionary with ``location`` and ``properties``,
 including an existing Container Apps environment ID, job configuration, and container template.
@@ -122,8 +122,8 @@ Verifying a live execution
 --------------------------
 
 The opt-in ``example_container_apps_job_executions`` system test starts an existing manual job
-twice, first on the worker and then in deferrable mode. Each start sets a different, nonsecret
-marker. A downstream task uses each returned XCom as the name in an Azure execution GET and checks
+twice, first on the worker and then in deferrable mode. Each start sets its own marker: the Dag run
+ID and task ID. A downstream task uses each returned XCom as the name in an Azure execution GET and checks
 the terminal status and marker. It logs the two verified execution names. The test does not
 provision, update, or delete a job.
 
