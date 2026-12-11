@@ -159,8 +159,8 @@ that accept provider-registered URI schemes can select ``azure-monitor://`` dire
 ``logging_config_class``.
 
 Restart the components and run a task. Once Azure has indexed the upload, select the attempt in
-the task's **Logs** tab. Its source starts with ``azure-monitor://``. An ingestion acknowledgement
-does not mean the rows are queryable yet. Set ``delete_local_logs = True`` only if this delay is
+the task's **Logs** tab. Its source starts with ``azure-monitor://``. Azure can accept an upload
+before its rows appear in query results. Set ``delete_local_logs = True`` only if this delay is
 acceptable: the worker then removes just the uploaded file after all batches succeed. A failed
 upload leaves the local file intact. The workspace table's retention policy governs how far back
 the UI can read after local files are removed.
