@@ -80,6 +80,10 @@ async def test_active_then_success(sleep, hook, trigger, active):
         (None, "not found"),
         (JobExecution(status="Failed", message="Azure message"), "Azure message"),
         (JobExecution(status="Stopped", reason="Azure reason"), "Azure reason"),
+        (
+            JobExecution({"name": "other", "properties": {"status": "Succeeded"}}),
+            "Azure returned execution 'other' while waiting for 'execution'",
+        ),
     ],
 )
 async def test_terminal_failure(hook, trigger, execution, message):
@@ -87,6 +91,7 @@ async def test_terminal_failure(hook, trigger, execution, message):
     result = [event async for event in trigger.run()]
     assert len(result) == 1
     assert result[0].payload["status"] == "error"
+    assert result[0].payload["execution_name"] == trigger.execution_name
     assert message in result[0].payload["message"]
     await trigger.on_kill()
     hook.async_stop_execution.assert_not_called()
