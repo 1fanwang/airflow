@@ -499,6 +499,59 @@ class TestACIOperator:
 
         assert log_mock.call_count == 0
 
+    @pytest.mark.parametrize("provisioning_state", ["Succeeded", "Failed"])
+    @mock.patch("airflow.providers.microsoft.azure.operators.container_instances.time", autospec=True)
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_without_current_container_state(self, hook_cls, mock_time, provisioning_state, caplog):
+        hook = hook_cls.return_value
+        hook.exists.return_value = False
+        hook.get_logs.return_value = []
+        hook.get_state.side_effect = [
+            ContainerGroup(
+                {
+                    "properties": {
+                        "provisioningState": provisioning_state,
+                        "containers": [
+                            {
+                                "name": "container-name",
+                                "properties": {"instanceView": {"events": [{"message": "Pulling image"}]}},
+                            }
+                        ],
+                    }
+                }
+            ),
+            make_mock_container(state="Running", exit_code=0, detail_status=""),
+            make_mock_container(state="Terminated", exit_code=0, detail_status="Completed"),
+        ]
+        mock_time.sleep.side_effect = [None, None]
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=False,
+            remove_on_success=False,
+        )
+
+        caplog.set_level("INFO")
+        if provisioning_state == "Failed":
+            with pytest.raises(AirflowException, match="non-zero exit code, 1"):
+                aci.execute(None)
+            hook.get_state.assert_called_once_with("resource-group", "container-name")
+            hook.get_logs.assert_not_called()
+            hook.delete.assert_called_once_with("resource-group", "container-name")
+        else:
+            assert aci.execute(None) == 0
+            assert hook.get_state.call_count == 3
+            assert hook.get_logs.call_count == 2
+            hook.delete.assert_not_called()
+        assert "Pulling image" in caplog
+
     @mock.patch("airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook")
     def test_execute_with_dnsconfig(self, aci_mock):
         dns_config = MagicMock()

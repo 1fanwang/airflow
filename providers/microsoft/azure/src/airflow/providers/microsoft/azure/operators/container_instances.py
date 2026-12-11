@@ -510,18 +510,8 @@ class AzureContainerInstancesOperator(BaseOperator):
             try:
                 cg_state = self.hook.get_state(resource_group, name)
                 instance_view = cg_state.containers[0].instance_view
-                # If there is no instance view, we show the provisioning state
-                if instance_view is not None:
-                    c_state = instance_view.current_state
-                    state, exit_code, detail_status = (
-                        c_state.state,
-                        c_state.exit_code,
-                        c_state.detail_status,
-                    )
-                else:
-                    state = cg_state.provisioning_state
-                    exit_code = 0
-                    detail_status = "Provisioning"
+                current_state = instance_view.current_state if instance_view is not None else None
+                state = current_state.state if current_state is not None else cg_state.provisioning_state
 
                 if instance_view is not None and instance_view.events is not None:
                     messages = [event.message for event in instance_view.events]
@@ -531,7 +521,8 @@ class AzureContainerInstancesOperator(BaseOperator):
                     self.log.info("Container group state changed to %s", state)
                     last_state = state
 
-                if state in ["Running", "Terminated", "Succeeded"]:
+                # Successful ARM provisioning does not mean the container has run.
+                if current_state is not None and state in ["Running", "Terminated", "Succeeded"]:
                     try:
                         logs = self.hook.get_logs(resource_group, name)
                         if logs and logs[0] is None:
@@ -543,9 +534,9 @@ class AzureContainerInstancesOperator(BaseOperator):
                             "Exception while getting logs from container instance, retrying..."
                         )
 
-                if state == "Terminated":
-                    self.log.info("Container exited with detail_status %s", detail_status)
-                    return exit_code
+                    if state == "Terminated":
+                        self.log.info("Container exited with detail_status %s", current_state.detail_status)
+                        return current_state.exit_code
 
                 if state == "Unhealthy":
                     self.log.error("Azure provision unhealthy")

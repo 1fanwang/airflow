@@ -70,12 +70,12 @@ class AzureContainerInstanceTrigger(BaseTrigger):
                 while True:
                     cg_state = await client.container_groups.get(self.resource_group, self.name)
                     instance_view = cg_state.containers[0].instance_view
+                    current_state = instance_view.current_state if instance_view is not None else None
 
-                    if instance_view is not None:
-                        c_state = instance_view.current_state
-                        state = c_state.state
-                        exit_code = c_state.exit_code
-                        detail_status = c_state.detail_status
+                    if current_state is not None:
+                        state = current_state.state
+                        exit_code = current_state.exit_code
+                        detail_status = current_state.detail_status
                     else:
                         prov = cg_state.provisioning_state
                         if prov in ("Failed", "Unhealthy"):
