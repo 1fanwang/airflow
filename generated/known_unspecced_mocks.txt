@@ -1102,7 +1102,7 @@ providers/microsoft/azure/tests/unit/microsoft/azure/transfers/test_s3_to_wasb.p
 providers/microsoft/azure/tests/unit/microsoft/azure/transfers/test_sftp_to_wasb.py::9
 providers/microsoft/azure/tests/unit/microsoft/azure/triggers/test_batch.py::21
 providers/microsoft/azure/tests/unit/microsoft/azure/triggers/test_compute.py::4
-providers/microsoft/azure/tests/unit/microsoft/azure/triggers/test_container_instance.py::24
+providers/microsoft/azure/tests/unit/microsoft/azure/triggers/test_container_instance.py::20
 providers/microsoft/azure/tests/unit/microsoft/azure/triggers/test_data_factory.py::17
 providers/microsoft/azure/tests/unit/microsoft/azure/triggers/test_message_bus.py::25
 providers/microsoft/azure/tests/unit/microsoft/azure/triggers/test_powerbi.py::26
