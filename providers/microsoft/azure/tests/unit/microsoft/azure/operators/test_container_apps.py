@@ -58,10 +58,25 @@ def test_worker_polls_once_per_interval_and_returns_execution(sleep, operator):
     operator.hook.stop_execution.assert_not_called()
 
 
-@pytest.mark.parametrize("execution", [None, JobExecution(status="Failed", message="Azure diagnostic")])
-def test_worker_failure(operator, execution):
+@pytest.mark.parametrize(
+    ("execution", "message"),
+    [
+        (None, "history"),
+        (
+            JobExecution(
+                {"name": "execution", "properties": {"status": "Failed", "message": "Azure diagnostic"}}
+            ),
+            "Azure diagnostic",
+        ),
+        (
+            JobExecution({"name": "other", "properties": {"status": "Succeeded"}}),
+            "Azure returned execution 'other' while waiting for 'execution'",
+        ),
+    ],
+)
+def test_worker_failure(operator, execution, message):
     operator.hook.get_execution.return_value = execution
-    with pytest.raises(AzureContainerAppsJobExecutionError, match="history|Azure diagnostic"):
+    with pytest.raises(AzureContainerAppsJobExecutionError, match=message):
         operator.execute({})
 
 

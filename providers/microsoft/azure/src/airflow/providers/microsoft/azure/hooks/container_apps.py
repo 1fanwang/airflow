@@ -150,6 +150,12 @@ def get_execution_result(execution_name: str, execution: JobExecution | None) ->
             "execution_name": execution_name,
             "message": f"Execution {execution_name!r} was not found in Azure execution history",
         }
+    if execution.name is not None and execution.name != execution_name:
+        return {
+            "status": "error",
+            "execution_name": execution_name,
+            "message": f"Azure returned execution {execution.name!r} while waiting for {execution_name!r}",
+        }
     status = execution.status or ""
     normalized = status.strip().lower()
     if normalized in {"", "running", "processing", "unknown"}:

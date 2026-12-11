@@ -33,7 +33,7 @@ the worker, and returns the job name for XCom. It does not start an execution.
 .. _howto/operator:AzureContainerAppsCreateOrUpdateJobOperator:
 
 Creating or updating a job
--------------------------
+--------------------------
 
 Supply ``job_definition`` as an Azure job resource dictionary with ``location`` and ``properties``,
 including an existing Container Apps environment ID, job configuration, and container template.
@@ -96,6 +96,8 @@ Results returned after the deadline are treated as timeouts, even if Azure repor
 
 Both modes follow only the submitted execution. Running, processing, unknown, and empty statuses
 remain active. Succeeded completes; other statuses fail with Azure's message or reason when available.
+If Azure names a different execution in a status response, the task fails rather than returning
+that execution's success.
 If a direct lookup returns not found, execution history is searched for that exact name. An execution
 absent from history fails; absence never implies success.
 
@@ -115,3 +117,29 @@ cleared, or marked successful. On those versions, stop it in Azure. This provide
 the minimum Airflow version. Generic trigger cleanup, redistribution, and triggerer shutdown do not
 stop Azure work. An Airflow-level ``execution_timeout`` can also terminate a deferred task before
 this operator's deadline; use ``timeout_seconds`` when the Azure execution must be stopped on timeout.
+
+Verifying a live execution
+--------------------------
+
+The opt-in ``example_container_apps_job_executions`` system test starts an existing manual job
+twice, first on the worker and then in deferrable mode. Each start sets its own marker: the Dag run
+ID and task ID. A downstream task uses each returned XCom as the name in an Azure execution GET and checks
+the terminal status and marker. It logs the two verified execution names. The test does not
+provision, update, or delete a job.
+
+Use a disposable manual job with one replica, no replica retries, and a replica timeout of at most
+180 seconds. Its named container must exit successfully without its configured environment: the
+marker replaces that container's environment for each execution.
+Give the designated worker and triggerer identity read, start, and exact-execution stop permissions
+on that job only. In an isolated test runner with a fresh private metadata database and that
+identity already provisioned, set
+``ACA_SUBSCRIPTION_ID``, ``ACA_RESOURCE_GROUP``, ``ACA_JOB_NAME``, and ``ACA_CONTAINER_NAME``.
+For federated workload identity, run the following **inside** the prepared test environment;
+the platform supplies the identity, not a developer's Azure CLI login:
+
+.. code-block:: bash
+
+    export AZURE_TOKEN_CREDENTIALS=WorkloadIdentityCredential
+    export AIRFLOW_CONN_AZURE_ACA_PROOF='{"conn_type":"azure"}'
+    export RUN_AZURE_CONTAINER_APPS_JOB_TEST=1
+    pytest --system --with-db-init -s providers/microsoft/azure/tests/system/microsoft/azure/example_container_apps_job_executions.py::test_run
