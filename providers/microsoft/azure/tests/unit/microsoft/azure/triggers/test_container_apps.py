@@ -78,8 +78,18 @@ async def test_active_then_success(sleep, hook, trigger, active):
     ("execution", "message"),
     [
         (None, "not found"),
-        (JobExecution(status="Failed", message="Azure message"), "Azure message"),
-        (JobExecution(status="Stopped", reason="Azure reason"), "Azure reason"),
+        (
+            JobExecution(
+                {"name": "execution", "properties": {"status": "Failed", "message": "Azure message"}}
+            ),
+            "Azure message",
+        ),
+        (
+            JobExecution(
+                {"name": "execution", "properties": {"status": "Stopped", "reason": "Azure reason"}}
+            ),
+            "Azure reason",
+        ),
         (
             JobExecution({"name": "other", "properties": {"status": "Succeeded"}}),
             "Azure returned execution 'other' while waiting for 'execution'",

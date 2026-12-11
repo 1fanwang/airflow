@@ -62,7 +62,12 @@ def test_worker_polls_once_per_interval_and_returns_execution(sleep, operator):
     ("execution", "message"),
     [
         (None, "history"),
-        (JobExecution(status="Failed", message="Azure diagnostic"), "Azure diagnostic"),
+        (
+            JobExecution(
+                {"name": "execution", "properties": {"status": "Failed", "message": "Azure diagnostic"}}
+            ),
+            "Azure diagnostic",
+        ),
         (
             JobExecution({"name": "other", "properties": {"status": "Succeeded"}}),
             "Azure returned execution 'other' while waiting for 'execution'",
