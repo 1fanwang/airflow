@@ -80,11 +80,9 @@ class AzureKeyVaultBackend(BaseSecretsBackend, LoggingMixin):
         If not given, it falls back to ``DefaultAzureCredential``
     :param client_id: The client id of an Azure Key Vault to use.
         If not given, it falls back to ``DefaultAzureCredential``
-    :param managed_identity_client_id: The client ID of a user-assigned managed identity.
-        If provided with `workload_identity_tenant_id`, they'll pass to ``DefaultAzureCredential``.
-    :param workload_identity_tenant_id: ID of the application's Microsoft Entra tenant.
-        Also called its "directory" ID.
-        If provided with `managed_identity_client_id`, they'll pass to ``DefaultAzureCredential``.
+    :param managed_identity_client_id: The client ID of the user-assigned managed identity to use.
+    :param workload_identity_tenant_id: Microsoft Entra tenant for workload identity, used with
+        ``managed_identity_client_id``.
     """
 
     def __init__(

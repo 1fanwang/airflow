@@ -35,6 +35,7 @@ There is one way to connect to Azure Data Lake using Airflow.
 2. Fallback on `DefaultAzureCredential
    <https://docs.microsoft.com/en-us/python/api/overview/azure/identity-readme?view=azure-python#defaultazurecredential>`_.
    This includes a mechanism to try different options to authenticate: Managed System Identity, environment variables, authentication through Azure CLI...
+   To select a user-assigned identity, see :ref:`howto/connection:azure:managed-identity`.
 
 Default Connection IDs
 ----------------------

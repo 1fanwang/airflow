@@ -1094,7 +1094,7 @@ providers/microsoft/azure/tests/unit/microsoft/azure/sensors/test_cosmos.py::2
 providers/microsoft/azure/tests/unit/microsoft/azure/sensors/test_data_factory.py::9
 providers/microsoft/azure/tests/unit/microsoft/azure/sensors/test_msgraph.py::1
 providers/microsoft/azure/tests/unit/microsoft/azure/sensors/test_wasb.py::16
-providers/microsoft/azure/tests/unit/microsoft/azure/test_utils.py::12
+providers/microsoft/azure/tests/unit/microsoft/azure/test_utils.py::10
 providers/microsoft/azure/tests/unit/microsoft/azure/transfers/test_gcs_to_wasb.py::36
 providers/microsoft/azure/tests/unit/microsoft/azure/transfers/test_local_to_adls.py::3
 providers/microsoft/azure/tests/unit/microsoft/azure/transfers/test_oracle_to_azure_data_lake.py::3

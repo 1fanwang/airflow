@@ -103,17 +103,35 @@ def test_add_managed_identity_connection_widgets():
     assert widgets["foo"] == "bar"
 
 
-@mock.patch(f"{MODULE}.DefaultAzureCredential")
-def test_get_sync_default_azure_credential(mock_default_azure_credential):
-    get_sync_default_azure_credential()
-
-    assert mock_default_azure_credential.called
-
-
-@mock.patch(f"{MODULE}.AsyncDefaultAzureCredential")
-def test_get_async_default_azure_credential(mock_default_azure_credential):
-    get_async_default_azure_credential()
-    assert mock_default_azure_credential.called
+@pytest.mark.parametrize(
+    ("get_credential", "credential_class"),
+    [
+        (get_sync_default_azure_credential, "DefaultAzureCredential"),
+        (get_async_default_azure_credential, "AsyncDefaultAzureCredential"),
+    ],
+    ids=["sync", "async"],
+)
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, {}),
+        ({"managed_identity_client_id": "client-id"}, {"managed_identity_client_id": "client-id"}),
+        ({"workload_identity_tenant_id": "tenant-id"}, {}),
+        (
+            {"managed_identity_client_id": "client-id", "workload_identity_tenant_id": "tenant-id"},
+            {
+                "managed_identity_client_id": "client-id",
+                "workload_identity_tenant_id": "tenant-id",
+                "additionally_allowed_tenants": ["tenant-id"],
+            },
+        ),
+    ],
+    ids=["default", "client-only", "tenant-only", "workload-identity"],
+)
+def test_get_default_azure_credential(get_credential, credential_class, options, expected):
+    with patch(f"{MODULE}.{credential_class}", autospec=True) as credential:
+        get_credential(**options)
+    credential.assert_called_once_with(**expected)
 
 
 class TestAzureIdentityCredentialAdapter:

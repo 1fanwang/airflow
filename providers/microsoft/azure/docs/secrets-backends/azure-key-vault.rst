@@ -93,7 +93,8 @@ Authentication
 There are 3 ways to authenticate Azure Key Vault  backend.
 
 1. Set ``tenant_id``, ``client_id``, ``client_secret`` (using `ClientSecretCredential <https://learn.microsoft.com/en-us/python/api/azure-identity/azure.identity.clientsecretcredential?view=azure-python>`_)
-2. Set ``managed_identity_client_id``, ``workload_identity_tenant_id`` (using `DefaultAzureCredential <https://learn.microsoft.com/en-us/python/api/azure-identity/azure.identity.defaultazurecredential?view=azure-python>`_ with these arguments)
+2. Set ``managed_identity_client_id`` to select a user-assigned managed identity. To specify a tenant for
+   workload identity, also set ``workload_identity_tenant_id``. See :ref:`howto/connection:azure:managed-identity`.
 3. Not providing extra connection configuration for falling back to `DefaultAzureCredential <https://learn.microsoft.com/en-us/python/api/azure-identity/azure.identity.defaultazurecredential?view=azure-python>`_
 
 

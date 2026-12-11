@@ -38,7 +38,7 @@ There are five ways to connect to Azure Data Explorer using Airflow.
 3. Use a `AAD device code
    <https://docs.microsoft.com/en-us/azure/active-directory/develop/v2-oauth2-device-code>`_
    (i.e. use "AAD_DEVICE" as the Authentication Method in the Airflow connection).
-4. Use managed identity by setting ``managed_identity_client_id``, ``workload_identity_tenant_id`` (under the hook, it uses DefaultAzureCredential_ with these arguments)
+4. Configure :ref:`managed identity or workload identity <howto/connection:azure:managed-identity>` for DefaultAzureCredential_.
 5. Fallback on DefaultAzureCredential_.
    This includes a mechanism to try different options to authenticate: Managed System Identity, environment variables, authentication through Azure CLI and etc.
 
@@ -85,7 +85,7 @@ Application Certificate Thumbprint (optional)
     Specify the thumbprint needed for use with AAD_APP_CERT authentication method.
 
 Managed Identity Client ID (optional)
-    The client ID of a user-assigned managed identity. If provided with ``workload_identity_tenant_id``, they'll pass to DefaultAzureCredential_.
+    The client ID of the user-assigned managed identity.
 
 Workload Identity Tenant ID (optional)
     ID of the application's Microsoft Entra tenant. Also called its "directory" ID. If provided with ``managed_identity_client_id``, they'll pass to DefaultAzureCredential_.

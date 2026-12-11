@@ -31,7 +31,7 @@ There are three ways to connect to Azure Cosmos using Airflow.
 
 1. Use `Primary Keys`_
    i.e. add specific credentials (client_id, secret, tenant) and account name to the Airflow connection.
-2. Use managed identity by setting ``managed_identity_client_id``, ``workload_identity_tenant_id`` (under the hook, it uses DefaultAzureCredential_ with these arguments)
+2. Configure :ref:`managed identity or workload identity <howto/connection:azure:managed-identity>` for DefaultAzureCredential_.
 3. Fallback on DefaultAzureCredential_.
    This includes a mechanism to try different options to authenticate: Managed System Identity, environment variables, authentication through Azure CLI, etc.
 
@@ -59,7 +59,7 @@ Extra (optional)
     * ``partition_key``: Specify the partition key for the collection.
     * ``subscription_id``: Specify the ID of the subscription used for the initial connection. Required for falling back to DefaultAzureCredential_
     * ``resource_group_name``: Specify the  Azure Resource Group Name under which the desired azure cosmos resides. Required for falling back to DefaultAzureCredential_
-    * ``managed_identity_client_id``:  The client ID of a user-assigned managed identity. If provided with `workload_identity_tenant_id`, they'll pass to ``DefaultAzureCredential``.
+    * ``managed_identity_client_id``: The client ID of the user-assigned managed identity.
     * ``workload_identity_tenant_id``: ID of the application's Microsoft Entra tenant. Also called its "directory" ID. If provided with `managed_identity_client_id`, they'll pass to ``DefaultAzureCredential``.
 
 

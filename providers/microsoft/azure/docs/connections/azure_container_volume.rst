@@ -33,7 +33,7 @@ There are four ways to connect to Azure Container Volume using Airflow.
    i.e. add specific credentials (client_id, secret) and subscription id to the Airflow connection.
 2. Use a `Connection String`_
    i.e. add connection string to ``connection_string`` in the Airflow connection.
-3. Use managed identity by setting ``managed_identity_client_id``, ``workload_identity_tenant_id`` (under the hook, it uses DefaultAzureCredential_ with these arguments)
+3. Configure :ref:`managed identity or workload identity <howto/connection:azure:managed-identity>` for DefaultAzureCredential_.
 4. Fallback on DefaultAzureCredential_.
    This includes a mechanism to try different options to authenticate: Managed System Identity, environment variables, authentication through Azure CLI, etc.
    ``subscription_id`` and ``resource_group`` are required in this authentication mechanism.
@@ -67,7 +67,7 @@ Extra (optional)
     * ``connection_string``: Connection string for use with connection string authentication. It can be left out to fall back on DefaultAzureCredential_.
     * ``subscription_id``: The ID of the subscription used for the initial connection. This is needed for Azure Active Directory (DefaultAzureCredential_) authentication.
     * ``resource_group``: Azure Resource Group Name under which the desired Azure file volume resides. This is needed for Azure Active Directory (DefaultAzureCredential_) authentication.
-    * ``managed_identity_client_id``:  The client ID of a user-assigned managed identity. If provided with ``workload_identity_tenant_id``, they'll pass to DefaultAzureCredential_.
+    * ``managed_identity_client_id``: The client ID of the user-assigned managed identity.
     * ``workload_identity_tenant_id``: ID of the application's Microsoft Entra tenant. Also called its "directory" ID. If provided with ``managed_identity_client_id``, they'll pass to DefaultAzureCredential_.
 
 When specifying the connection in environment variable you should specify

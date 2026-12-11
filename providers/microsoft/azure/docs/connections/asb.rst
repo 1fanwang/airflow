@@ -31,7 +31,7 @@ There are three ways to authenticate and authorize access to Azure Service Bus r
 
 1. Use a `Connection String`_
    i.e. Use connection string Field to add ``Connection String`` in the Airflow connection.
-2. Use managed identity by setting ``managed_identity_client_id``, ``workload_identity_tenant_id`` (under the hook, it uses DefaultAzureCredential_ with these arguments)
+2. Configure :ref:`managed identity or workload identity <howto/connection:azure:managed-identity>` for DefaultAzureCredential_.
 3. Fallback on DefaultAzureCredential_.
    This includes a mechanism to try different options to authenticate: Managed System Identity, environment variables, authentication through Azure CLI and etc.
    ``fully_qualified_namespace`` is required in this authentication mechanism.
@@ -58,7 +58,7 @@ Fully Qualified Namespace (optional)
    This is required when falling back to DefaultAzureCredential_.
 
 Managed Identity Client ID (optional)
-    The client ID of a user-assigned managed identity. If provided with ``workload_identity_tenant_id``, they'll pass to DefaultAzureCredential_.
+    The client ID of the user-assigned managed identity.
 
 Workload Identity Tenant ID (optional)
     ID of the application's Microsoft Entra tenant. Also called its "directory" ID. If provided with ``managed_identity_client_id``, they'll pass to DefaultAzureCredential_.

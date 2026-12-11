@@ -35,7 +35,7 @@ There are three ways to connect to Azure AI Search using Airflow.
    A query key is enough to read documents, writing them needs an admin key.
 3. Fallback on DefaultAzureCredential_ when the connection has neither.
    This includes a mechanism to try different options to authenticate: Managed System Identity, environment variables, authentication through Azure CLI...
-   Set ``managed_identity_client_id`` and ``workload_identity_tenant_id`` to use a specific managed identity.
+   To select a user-assigned identity, see :ref:`howto/connection:azure:managed-identity`.
 
 With a service principal or ``DefaultAzureCredential`` the identity needs the
 `Search Index Data Reader`_ role on the search service, or ``Search Index Data Contributor`` to write documents.
@@ -70,7 +70,7 @@ Batch Size (optional)
     Specify the ``batch_size``: the number of documents the hook sends per write request, from 1 to 1000 (the default).
 
 Managed Identity Client ID (optional)
-    The client ID of a user-assigned managed identity. If provided with ``workload_identity_tenant_id``, they'll pass to DefaultAzureCredential_.
+    The client ID of the user-assigned managed identity.
 
 Workload Identity Tenant ID (optional)
     ID of the application's Microsoft Entra tenant. Also called its "directory" ID. If provided with ``managed_identity_client_id``, they'll pass to DefaultAzureCredential_.

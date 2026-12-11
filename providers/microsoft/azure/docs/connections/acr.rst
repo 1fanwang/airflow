@@ -32,7 +32,7 @@ There are three way to connect to Azure Container Registry using Airflow.
 1. Use `Individual login with Azure AD
    <https://docs.microsoft.com/en-us/azure/container-registry/container-registry-authentication#individual-login-with-azure-ad>`_
    i.e. add specific credentials to the Airflow connection.
-2. Use managed identity by setting ``managed_identity_client_id``, ``workload_identity_tenant_id`` (under the hook, it uses DefaultAzureCredential_ with these arguments)
+2. Configure :ref:`managed identity or workload identity <howto/connection:azure:managed-identity>` for DefaultAzureCredential_.
 3. Fallback on DefaultAzureCredential_.
    This includes a mechanism to try different options to authenticate: Managed System Identity, environment variables, authentication through Azure CLI...
 
@@ -64,7 +64,7 @@ Resource Group Name (optional)
     Use extra param ``resource_group`` to pass in the resource group name.
 
 Managed Identity Client ID (optional)
-    The client ID of a user-assigned managed identity. If provided with ``workload_identity_tenant_id``, they'll pass to DefaultAzureCredential_.
+    The client ID of the user-assigned managed identity.
 
 Workload Identity Tenant ID (optional)
     ID of the application's Microsoft Entra tenant. Also called its "directory" ID. If provided with ``managed_identity_client_id``, they'll pass to DefaultAzureCredential_.

@@ -61,12 +61,7 @@ def _get_default_azure_credential(
     managed_identity_client_id: str | None = None,
     workload_identity_tenant_id: str | None = None,
 ) -> DefaultAzureCredential:
-    """
-    Get DefaultAzureCredential based on provided arguments.
-
-    If managed_identity_client_id and workload_identity_tenant_id are provided, this function returns
-    DefaultAzureCredential with managed identity.
-    """
+    """Get DefaultAzureCredential with the configured identity options."""
     credential_cls: type[DefaultAzureCredential] = DefaultAzureCredential
     if managed_identity_client_id and workload_identity_tenant_id:
         return credential_cls(
@@ -74,6 +69,8 @@ def _get_default_azure_credential(
             workload_identity_tenant_id=workload_identity_tenant_id,
             additionally_allowed_tenants=[workload_identity_tenant_id],
         )
+    if managed_identity_client_id:
+        return credential_cls(managed_identity_client_id=managed_identity_client_id)
     return credential_cls()
 
 
@@ -82,12 +79,7 @@ def _get_async_default_azure_credential(
     managed_identity_client_id: str | None = None,
     workload_identity_tenant_id: str | None = None,
 ) -> AsyncDefaultAzureCredential:
-    """
-    Get AsyncDefaultAzureCredential based on provided arguments.
-
-    If managed_identity_client_id and workload_identity_tenant_id are provided, this function returns
-    AsyncDefaultAzureCredential with managed identity.
-    """
+    """Get AsyncDefaultAzureCredential with the configured identity options."""
     credential_cls: type[AsyncDefaultAzureCredential] = AsyncDefaultAzureCredential
     if managed_identity_client_id and workload_identity_tenant_id:
         return credential_cls(
@@ -95,6 +87,8 @@ def _get_async_default_azure_credential(
             workload_identity_tenant_id=workload_identity_tenant_id,
             additionally_allowed_tenants=[workload_identity_tenant_id],
         )
+    if managed_identity_client_id:
+        return credential_cls(managed_identity_client_id=managed_identity_client_id)
     return credential_cls()
 
 
@@ -152,11 +146,9 @@ class AzureIdentityCredentialAdapter(BasicTokenAuthentication):
 
         :param credential: Any azure-identity credential (DefaultAzureCredential by default)
         :param resource_id: The scope to use to get the token (default ARM)
-        :param managed_identity_client_id: The client ID of a user-assigned managed identity.
-            If provided with `workload_identity_tenant_id`, they'll pass to ``DefaultAzureCredential``.
-        :param workload_identity_tenant_id: ID of the application's Microsoft Entra tenant.
-            Also called its "directory" ID.
-            If provided with `managed_identity_client_id`, they'll pass to ``DefaultAzureCredential``.
+        :param managed_identity_client_id: The client ID of the user-assigned managed identity to use.
+        :param workload_identity_tenant_id: Microsoft Entra tenant for workload identity, used with
+            ``managed_identity_client_id``.
         """
         super().__init__(None)  # type: ignore[arg-type]
         if credential is None:

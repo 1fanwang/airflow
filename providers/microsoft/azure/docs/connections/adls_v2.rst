@@ -35,6 +35,7 @@ Currently, there are three ways to connect to Azure Data Lake Storage Gen2 using
    i.e. add connection string to ``connection_string`` in the Airflow connection.
 3. Fallback on DefaultAzureCredential_.
    This includes a mechanism to try different options to authenticate: Managed System Identity, environment variables, authentication through Azure CLI, etc.
+   To select a user-assigned identity for the hook, see :ref:`howto/connection:azure:managed-identity`.
 
 
 Only one authorization method can be used at a time. If you need to manage multiple credentials or keys then you should
