@@ -101,6 +101,12 @@ Doc-only
 
 .. note::
 
+    On Task SDK versions that accept failure causes, ``KubernetesPodOperator`` reports observed
+    workload disruptions using the executor's documented mapping. ``OOMKilled`` and node-pressure
+    evictions remain diagnostic reasons without an infrastructure category. This does not change retries.
+
+.. note::
+
     ``AsyncKubernetesHook`` now reuses its API client for non-exec authentication.
     Direct hook users must call ``await hook.close()`` when finished to release the
     connection pool and SSL context. Pod and job triggers close the hook during cleanup.

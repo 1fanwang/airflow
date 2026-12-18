@@ -155,7 +155,7 @@ providers/cncf/kubernetes/src/airflow/providers/cncf/kubernetes/hooks/kubernetes
 providers/cncf/kubernetes/src/airflow/providers/cncf/kubernetes/operators/custom_object_launcher.py::4
 providers/cncf/kubernetes/src/airflow/providers/cncf/kubernetes/operators/job.py::5
 providers/cncf/kubernetes/src/airflow/providers/cncf/kubernetes/operators/kueue.py::2
-providers/cncf/kubernetes/src/airflow/providers/cncf/kubernetes/operators/pod.py::3
+providers/cncf/kubernetes/src/airflow/providers/cncf/kubernetes/operators/pod.py::1
 providers/cncf/kubernetes/src/airflow/providers/cncf/kubernetes/operators/resource.py::3
 providers/cncf/kubernetes/src/airflow/providers/cncf/kubernetes/operators/spark_kubernetes.py::1
 providers/cncf/kubernetes/src/airflow/providers/cncf/kubernetes/resource_convert/env_variable.py::1
