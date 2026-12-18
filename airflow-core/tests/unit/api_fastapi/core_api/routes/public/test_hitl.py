@@ -455,6 +455,7 @@ def expected_sample_hitl_detail_dict(sample_ti: TaskInstance) -> dict[str, Any]:
             "task_id": TASK_ID,
             "team_name": None,
             "state_reason": None,
+            "failure_kind": None,
             "retry_at": None,
             "trigger": None,
             "triggerer_job": None,
