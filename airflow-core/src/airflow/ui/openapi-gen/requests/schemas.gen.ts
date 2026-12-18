@@ -9278,6 +9278,13 @@ export const $TaskDependencyResponse = {
     description: 'Task Dependency serializer for responses.'
 } as const;
 
+export const $TaskFailureKind = {
+    type: 'string',
+    enum: ['infra', 'application', 'timeout', 'manual'],
+    title: 'TaskFailureKind',
+    description: 'Cause of a task failure, when Airflow can establish it.'
+} as const;
+
 export const $TaskInletAssetReference = {
     properties: {
         dag_id: {
@@ -9477,6 +9484,16 @@ export const $TaskInstanceHistoryResponse = {
             anyOf: [
                 {
                     '$ref': '#/components/schemas/TaskInstanceState'
+                },
+                {
+                    type: 'null'
+                }
+            ]
+        },
+        failure_kind: {
+            anyOf: [
+                {
+                    '$ref': '#/components/schemas/TaskFailureKind'
                 },
                 {
                     type: 'null'
@@ -9778,6 +9795,16 @@ export const $TaskInstanceResponse = {
             anyOf: [
                 {
                     '$ref': '#/components/schemas/TaskInstanceState'
+                },
+                {
+                    type: 'null'
+                }
+            ]
+        },
+        failure_kind: {
+            anyOf: [
+                {
+                    '$ref': '#/components/schemas/TaskFailureKind'
                 },
                 {
                     type: 'null'

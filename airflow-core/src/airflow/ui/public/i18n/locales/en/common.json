@@ -487,6 +487,14 @@
     "dagVersion": "Dag Version",
     "executor": "Executor",
     "executorConfig": "Executor Config",
+    "failureKind": "Failure category",
+    "failureKinds": {
+      "application": "Application",
+      "infra": "Infrastructure",
+      "manual": "Manual",
+      "notRecorded": "Not recorded",
+      "timeout": "Execution timeout"
+    },
     "hostname": "Hostname",
     "id": "ID",
     "iteration": "Iteration",

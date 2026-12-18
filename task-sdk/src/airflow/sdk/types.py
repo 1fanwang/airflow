@@ -25,7 +25,7 @@ from airflow.sdk.api.datamodels._generated import WeightRule
 from airflow.sdk.bases.xcom import BaseXCom
 from airflow.sdk.definitions._internal.types import NOTSET, ArgNotSet
 
-__all__ = ["TaskInstance", "TaskInstanceKey"]
+__all__ = ["PreviousFailedTry", "TaskInstance", "TaskInstanceKey"]
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
     from airflow.models.taskinstance import TaskInstance as SchedulerTaskInstance
     from airflow.sdk._shared.logging.types import Logger as Logger
+    from airflow.sdk._shared.state import TaskFailureKind
     from airflow.sdk.api.datamodels._generated import (
         AssetEventDagRunReference,
         DagRunState,
@@ -129,6 +130,15 @@ class DagRunProtocol(Protocol):
     note: str | None
 
 
+class PreviousFailedTry(NamedTuple):
+    """Read-only failure information from this task's immediately preceding attempt."""
+
+    id: uuid.UUID
+    try_number: int
+    failure_kind: TaskFailureKind | None
+    state_reason: str | None
+
+
 class RuntimeTaskInstanceProtocol(Protocol):
     """Minimal interface for a task instance available during the execution."""
 
@@ -167,6 +177,9 @@ class RuntimeTaskInstanceProtocol(Protocol):
 
     @property
     def expanded_ti_count(self) -> int | None: ...
+
+    @property
+    def previous_failed_try(self) -> PreviousFailedTry | None: ...
 
     def xcom_pull(
         self,

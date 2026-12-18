@@ -59,6 +59,7 @@ from airflow.sdk.api.datamodels._generated import (
     DagRunState,
     DagRunType,
     LoopContext,
+    PreviousFailedTry,
     PreviousTIResponse,
     TaskInstance,
     TIRunContext,
@@ -73,6 +74,7 @@ from airflow.sdk.execution_time.comms import (
     GetXComSequenceSlice,
     PreviousTIResult,
     PutVariable,
+    RetryTask,
     StartupDetails,
     TaskState,
     VariableResult,
@@ -637,6 +639,18 @@ class TestRealBundleArgBindingsDowngrade:
             assert ti["region_id"] == startup_details.ti.region_id
             assert ti["region_index"] == 7
 
+    @pytest.mark.parametrize("version", ["2026-12-01", "2027-02-28"])
+    def test_previous_failed_try_follows_supervisor_version(self, real_migrator, startup_details, version):
+        previous = PreviousFailedTry(
+            id=startup_details.ti.id, try_number=1, failure_kind=None, state_reason="unknown"
+        )
+        startup_details.ti_context.previous_failed_try = previous
+        context = real_migrator.downgrade(startup_details, version).model_dump()["ti_context"]
+        if version == "2027-02-28":
+            assert context["previous_failed_try"] == previous.model_dump()
+        else:
+            assert "previous_failed_try" not in context
+
     @pytest.mark.parametrize("version", ["2026-06-16", "2026-10-30", "2027-02-28"])
     def test_execution_timeout_follows_supervisor_version(self, real_migrator, startup_details, version):
         startup_details.ti_context.execution_timeout = 90.0
@@ -693,6 +707,27 @@ class TestRealBundleRetryReason:
         body = {"type": "TaskState", "state": "failed", "end_date": None, "rendered_map_index": None}
         out = real_migrator.upgrade(body, TaskState, "2026-06-16")
         assert out["retry_reason"] is None
+
+
+class TestRealBundleFailureKind:
+    @pytest.fixture
+    def real_migrator(self) -> SchemaVersionMigrator:
+        return get_schema_version_migrator()
+
+    @pytest.mark.parametrize("version", ["2026-06-16", "2026-10-30", "2027-02-28"])
+    @pytest.mark.parametrize("message_type", [TaskState, RetryTask])
+    def test_category_follows_supervisor_version(self, real_migrator, version, message_type):
+        message = message_type(
+            state="failed" if message_type is TaskState else "up_for_retry",
+            end_date=datetime.datetime(2026, 12, 7, tzinfo=datetime.UTC),
+            failure_kind="infra",
+        )
+        body = real_migrator.downgrade(message, version).model_dump()
+        if version == "2027-02-28":
+            assert body["failure_kind"] == "infra"
+        else:
+            assert "failure_kind" not in body
+            assert real_migrator.upgrade(body, message_type, version)["failure_kind"] is None
 
 
 class TestRealBundleXComBackendError:

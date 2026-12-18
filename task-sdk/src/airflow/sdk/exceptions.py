@@ -25,6 +25,7 @@ from airflow.sdk import TriggerRule
 
 # Re exporting AirflowConfigException from shared configuration
 from airflow.sdk._shared.configuration.exceptions import AirflowConfigException as AirflowConfigException
+from airflow.sdk._shared.state import TaskFailureKind as TaskFailureKind  # noqa: TC001
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -41,6 +42,10 @@ class AirflowException(Exception):
     """
 
     status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+    failure_kind: TaskFailureKind | None = None
+    """Optional category observed by an operator; a reason alone leaves it unknown."""
+    failure_reason: str | None = None
+    """Optional diagnostic token for the workload failure, distinct from retry-policy text."""
 
     def serialize(self):
         cls = self.__class__

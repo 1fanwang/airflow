@@ -407,22 +407,34 @@ func TestSucceedTaskWire(t *testing.T) {
 
 func TestTaskStateWire(t *testing.T) {
 	endDate := time.Date(2024, 1, 15, 10, 30, 0, 0, time.UTC)
-	m := decodeToMap(t, genmodels.TaskState{
-		Type: genmodels.TypeTaskState, State: genmodels.TaskStateStateFailed, EndDate: genmodels.TimePtr(endDate),
+	raw := marshalBody(t, map[string]any{
+		"type":         genmodels.TypeTaskState,
+		"state":        genmodels.TaskStateStateFailed,
+		"end_date":     endDate,
+		"failure_kind": "infra",
 	})
+	var state genmodels.TaskState
+	require.NoError(t, decodeBody(raw, &state))
+	m := decodeToMap(t, state)
 	assert.Equal(t, "TaskState", m["type"])
 	assert.Equal(t, "failed", m["state"])
+	assert.Equal(t, "infra", m["failure_kind"])
 }
 
 func TestRetryTaskWire(t *testing.T) {
 	endDate := time.Date(2024, 1, 15, 10, 30, 0, 0, time.UTC)
-	m := decodeToMap(t, genmodels.RetryTask{
-		Type:        genmodels.TypeRetryTask,
-		EndDate:     genmodels.Time(endDate),
-		RetryReason: "boom",
+	raw := marshalBody(t, map[string]any{
+		"type":         genmodels.TypeRetryTask,
+		"end_date":     endDate,
+		"retry_reason": "boom",
+		"failure_kind": "timeout",
 	})
+	var retry genmodels.RetryTask
+	require.NoError(t, decodeBody(raw, &retry))
+	m := decodeToMap(t, retry)
 	assert.Equal(t, "RetryTask", m["type"])
 	assert.Equal(t, "boom", m["retry_reason"])
+	assert.Equal(t, "timeout", m["failure_kind"])
 }
 
 func TestTaskStateConstants_WireValues(t *testing.T) {

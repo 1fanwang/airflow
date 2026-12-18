@@ -19,14 +19,16 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Sequence
+from datetime import timedelta
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
 import structlog
-from fastapi import Depends, HTTPException, Query, status
+from fastapi import Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import joinedload
 
+from airflow._shared.state import TaskFailureKind
 from airflow.api_fastapi.auth.managers.models.resource_details import DagAccessEntity
 from airflow.api_fastapi.common.cursors import (
     apply_cursor_filter,
@@ -565,6 +567,7 @@ def get_mapped_task_instance(
 def get_task_instances(
     dag_id: str,
     dag_run_id: str,
+    request: Request,
     dag_bag: DagBagDep,
     task_id: Annotated[FilterParam[str | None], Depends(filter_param_factory(TI.task_id, str | None))],
     run_after_range: Annotated[RangeFilter, Depends(datetime_range_filter_factory("run_after", TI))],
@@ -648,6 +651,14 @@ def get_task_instances(
     readable_ti_filter: ReadableTIFilterDep,
     session: SessionDep,
     resolver: CoordinateResolverDep,
+    failed_try_kind: Annotated[
+        TaskFailureKind | Literal["unclassified"] | None,
+        Query(
+            description="List failed attempts of this kind, including archived tries. "
+            "Use unclassified for failures with no recorded kind. Requires end_date_gte (inclusive) "
+            "and end_date_lt (exclusive), at most seven days apart. Defaults to newest end date first."
+        ),
+    ] = None,
     region_id: Annotated[UUID | None, Query()] = None,
     region_index: Annotated[int | None, Query(ge=-1)] = None,
     loop_id: Annotated[
@@ -687,6 +698,39 @@ def get_task_instances(
     use_cursor = cursor is not None
     dag_run = None
     query = add_public_map_index(eager_load_task_instance_for_validation(select(TI)))
+    if failed_try_kind is not None:
+        bounds = end_date_range.value
+        if bounds is None or bounds.lower_bound_gte is None or bounds.upper_bound_lt is None:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, "failed_try_kind requires end_date_gte and end_date_lt"
+            )
+        if any(
+            bound.tzinfo is None
+            for bound in (
+                bounds.lower_bound_gte,
+                bounds.upper_bound_lt,
+                bounds.lower_bound_gt,
+                bounds.upper_bound_lte,
+            )
+            if bound is not None
+        ):
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, "Failed attempt end dates must have timezone information"
+            )
+        if not timedelta(0) < bounds.upper_bound_lt - bounds.lower_bound_gte <= timedelta(days=7):
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, "Failed attempt window must be nonempty and at most seven days"
+            )
+        query = query.where(
+            TI.state == TaskInstanceState.FAILED,
+            TI.failure_kind.is_(None)
+            if failed_try_kind == "unclassified"
+            else TI.failure_kind == failed_try_kind,
+        ).execution_options(include_all_attempts=True)
+        # A failed try must actually have ended in this window; don't treat a NULL end date as now.
+        end_date_range = RangeFilter(bounds, TI.end_date)
+        if "order_by" not in request.query_params:
+            order_by.set_value(["-end_date"])
     if iteration is not None and loop_id is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "iteration requires loop_id")
     if loop_id is not None:

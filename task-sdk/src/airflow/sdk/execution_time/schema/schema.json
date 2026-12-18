@@ -3570,6 +3570,49 @@
       "title": "PreviousDagRunResult",
       "type": "object"
     },
+    "PreviousFailedTry": {
+      "description": "The immediately preceding failed attempt at this task coordinate.",
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "try_number": {
+          "title": "Try Number",
+          "type": "integer"
+        },
+        "failure_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskFailureKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "State Reason"
+        }
+      },
+      "required": [
+        "id",
+        "try_number",
+        "failure_kind",
+        "state_reason"
+      ],
+      "title": "PreviousFailedTry",
+      "type": "object"
+    },
     "PreviousTIResponse": {
       "description": "Schema for response with previous TaskInstance information.",
       "properties": {
@@ -3855,6 +3898,17 @@
           ],
           "default": null,
           "title": "Retry Reason"
+        },
+        "failure_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskFailureKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "type": {
           "const": "RetryTask",
@@ -4427,6 +4481,17 @@
       "title": "TaskCallbackRequest",
       "type": "object"
     },
+    "TaskFailureKind": {
+      "description": "Cause of a task failure, when Airflow can establish it.",
+      "enum": [
+        "infra",
+        "application",
+        "timeout",
+        "manual"
+      ],
+      "title": "TaskFailureKind",
+      "type": "string"
+    },
     "TaskInstanceState": {
       "description": "All possible states that a Task Instance can be in.\n\nNote that None is also allowed, so always use this in a type hint with Optional.",
       "enum": [
@@ -4529,6 +4594,17 @@
           ],
           "default": null,
           "title": "Retry Reason"
+        },
+        "failure_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskFailureKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "loop_decision": {
           "anyOf": [
@@ -5437,6 +5513,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/LoopContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "previous_failed_try": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PreviousFailedTry"
             },
             {
               "type": "null"

@@ -160,6 +160,36 @@ describe("Details retry at row", () => {
   });
 });
 
+describe("Details failure category", () => {
+  beforeEach(() => {
+    i18n.addResourceBundle("en", "common", commonLocale, true, true);
+  });
+
+  it.each([
+    ["infra", "Infrastructure"],
+    ["application", "Application"],
+    ["timeout", "Execution timeout"],
+    ["manual", "Manual"],
+    [null, "Not recorded"],
+  ] as const)("shows %s on the selected failed try after recovery", (kind, label) => {
+    renderDetails(buildTaskInstance({ state: "success" }), {
+      failure_kind: kind,
+      state: "failed",
+      state_reason: "observed failure",
+    });
+
+    expect(screen.getByText("Failure category")).toBeInTheDocument();
+    expect(screen.getByText(label)).toBeInTheDocument();
+    expect(screen.getByText("observed failure")).toBeInTheDocument();
+  });
+
+  it("does not show the previous try's category on a successful try", () => {
+    renderDetails(buildTaskInstance({ failure_kind: null, state: "success" }));
+
+    expect(screen.queryByText("Failure category")).not.toBeInTheDocument();
+  });
+});
+
 describe("Details loop context", () => {
   beforeEach(() => {
     i18n.addResourceBundle("en", "common", commonLocale, true, true);

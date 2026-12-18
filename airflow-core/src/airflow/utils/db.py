@@ -113,7 +113,7 @@ _REVISION_HEADS_MAP: dict[str, str] = {
     "3.2.0": "1d6611b6ab7c",
     "3.3.0": "d2f4e1b3c5a7",
     "3.4.0": "b4f1a7d2c903",
-    "3.5.0": "feb8b1e719ee",
+    "3.5.0": "9e6143a78b2c",
 }
 
 # Prefix used to identify tables holding data moved during migration.
@@ -1814,7 +1814,8 @@ def get_query_count(query_stmt: Select, *, session: Session) -> int:
     :meta private:
     """
     count_stmt = select(func.count()).select_from(query_stmt.order_by(None).subquery())
-    result = session.scalar(count_stmt)
+    # ORM visibility (notably include_all_attempts) is evaluated on the outer statement.
+    result = session.scalar(count_stmt, execution_options=query_stmt.get_execution_options())
     return result or 0
 
 

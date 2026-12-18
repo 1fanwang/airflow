@@ -62,8 +62,12 @@ def create_request_session_with_retries(status_forcelist: list[int]):
 class AirflowClient:
     """Client for interacting with the Airflow REST API."""
 
-    def __init__(self):
+    def __init__(
+        self, *, username: str = AIRFLOW_WWW_USER_USERNAME, password: str = AIRFLOW_WWW_USER_PASSWORD
+    ):
         self.session = create_request_session_with_retries(status_forcelist=[429])
+        self.username = username
+        self.password = password
 
     @cached_property
     def token(self):
@@ -77,7 +81,7 @@ class AirflowClient:
 
         login_response = session.post(
             url,
-            json={"username": AIRFLOW_WWW_USER_USERNAME, "password": AIRFLOW_WWW_USER_PASSWORD},
+            json={"username": self.username, "password": self.password},
         )
         access_token = login_response.json().get("access_token")
 

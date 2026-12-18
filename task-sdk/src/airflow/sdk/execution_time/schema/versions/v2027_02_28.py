@@ -41,9 +41,38 @@ from cadwyn import (
 )
 
 from airflow.dag_processing.processor import DagFileParseRequest  # noqa: SDK002
-from airflow.sdk.api.datamodels._generated import TIRunContext, TISuccessStatePayload, VariableResponse
+from airflow.sdk.api.datamodels._generated import (
+    TIRetryStatePayload,
+    TIRunContext,
+    TISuccessStatePayload,
+    VariableResponse,
+)
 from airflow.sdk.exceptions import ErrorType
-from airflow.sdk.execution_time.comms import ErrorResponse, PutVariable
+from airflow.sdk.execution_time.comms import ErrorResponse, PutVariable, RetryTask, TaskState
+
+
+class AddPreviousFailedTryToStartupDetails(VersionChange):
+    """Carry the preceding failed attempt in the worker's startup context."""
+
+    description = __doc__
+    instructions_to_migrate_to_previous_version = (
+        schema(TIRunContext).field("previous_failed_try").didnt_exist,
+    )
+
+
+class AddFailureKindToTaskOutcomes(VersionChange):
+    """Carry the observed category with failed and retry outcomes."""
+
+    description = __doc__
+    instructions_to_migrate_to_previous_version = (
+        schema(TaskState).field("failure_kind").didnt_exist,
+        schema(TIRetryStatePayload).field("failure_kind").didnt_exist,
+    )
+
+    @convert_response_to_previous_version_for(RetryTask)  # type: ignore[arg-type]
+    def remove_inherited_kind_from_retry(response: ResponseInfo) -> None:
+        """Strip the inherited field before validating the older strict payload."""
+        response.body.pop("failure_kind", None)
 
 
 class AddCallbackContextToDagFileParseRequest(VersionChange):

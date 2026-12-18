@@ -85,6 +85,7 @@ from airflow.sdk.api.datamodels._generated import (
     PreviousTIResponse,
     PrevSuccessfulDagRunResponse,
     TaskBreadcrumbsResponse,
+    TaskFailureKind,
     TaskInstance,
     TaskInstanceState,
     TaskStatesResponse,
@@ -983,6 +984,7 @@ class TaskState(BaseModel):
     type: Literal["TaskState"] = "TaskState"
     rendered_map_index: str | None = None
     retry_reason: str | None = None
+    failure_kind: TaskFailureKind | None = None
     loop_decision: LoopDecisionPayload | None = None
 
 

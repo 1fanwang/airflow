@@ -1553,6 +1553,17 @@ class TaskDependencyResponse(BaseModel):
     reason: Annotated[str, Field(title="Reason")]
 
 
+class TaskFailureKind(str, Enum):
+    """
+    Cause of a task failure, when Airflow can establish it.
+    """
+
+    INFRA = "infra"
+    APPLICATION = "application"
+    TIMEOUT = "timeout"
+    MANUAL = "manual"
+
+
 class TaskInletAssetReference(BaseModel):
     """
     Task inlet reference serializer for assets.
@@ -3067,6 +3078,7 @@ class TaskInstanceHistoryResponse(BaseModel):
     end_date: Annotated[datetime | None, Field(title="End Date")]
     duration: Annotated[float | None, Field(title="Duration")]
     state: TaskInstanceState | None
+    failure_kind: TaskFailureKind | None = None
     try_number: Annotated[int, Field(title="Try Number")]
     max_tries: Annotated[int, Field(title="Max Tries")]
     task_display_name: Annotated[str, Field(title="Task Display Name")]
@@ -3122,6 +3134,7 @@ class TaskInstanceResponse(BaseModel):
     end_date: Annotated[datetime | None, Field(title="End Date")]
     duration: Annotated[float | None, Field(title="Duration")]
     state: TaskInstanceState | None
+    failure_kind: TaskFailureKind | None = None
     try_number: Annotated[int, Field(title="Try Number")]
     max_tries: Annotated[int, Field(title="Max Tries")]
     task_display_name: Annotated[str, Field(title="Task Display Name")]

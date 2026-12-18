@@ -165,13 +165,61 @@ class TestListenerManager:
         mock_ti = "mock_task_instance"
         lm.hook.on_task_instance_running(previous_state=None, task_instance=mock_ti)
         lm.hook.on_task_instance_success(previous_state=None, task_instance=mock_ti)
-        lm.hook.on_task_instance_failed(previous_state=None, task_instance=mock_ti, error="test error")
+        lm.hook.on_task_instance_failed(
+            previous_state=None,
+            task_instance=mock_ti,
+            error="test error",
+            failure_kind=None,
+            reason=None,
+        )
 
         assert listener.events == [
             ("running", mock_ti),
             ("success", mock_ti),
             ("failed", mock_ti, "test error"),
         ]
+
+    @pytest.mark.parametrize(
+        ("failure_kind", "reason"),
+        [
+            (None, None),
+            ("infra", "PreemptionByScheduler"),
+            ("application", None),
+            ("timeout", "execution_timeout"),
+            ("manual", None),
+            (None, "OOMKilled"),
+        ],
+    )
+    def test_failure_cause_reaches_opted_in_listener(self, failure_kind, reason):
+        legacy_events = []
+        cause_events = []
+
+        class LegacyListener:
+            @hookimpl
+            def on_task_instance_failed(self, previous_state, task_instance, error):
+                legacy_events.append((previous_state, task_instance, error))
+
+        class CauseListener:
+            @hookimpl
+            def on_task_instance_failed(self, previous_state, task_instance, error, failure_kind, reason):
+                cause_events.append((previous_state, task_instance, error, failure_kind, reason))
+
+        manager = ListenerManager()
+        manager.add_hookspecs(taskinstance)
+        manager.add_listener(LegacyListener())
+        manager.add_listener(CauseListener())
+        ti = object()
+        error = ValueError("workload failed")
+        manager.hook.on_task_instance_failed(
+            previous_state=None,
+            task_instance=ti,
+            error=error,
+            failure_kind=failure_kind,
+            reason=reason,
+        )
+
+        assert legacy_events == [(None, ti, error)]
+        assert cause_events == [(None, ti, error, failure_kind, reason)]
 
 
 @pytest.fixture

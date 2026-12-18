@@ -488,6 +488,7 @@ def _patch_selected_task_state(
         [ti for ti in tis if ti.id not in superseded], later_loop_iterations=False, session=session
     )
     for ti in changed:
+        ti.failure_kind = TaskFailureKind.MANUAL if data["new_state"] == TaskInstanceState.FAILED else None
         if ti.state == TaskInstanceState.RESTARTING and ti.id in superseded:
             ti.complete_restart(session=session, terminal_outcome=data["new_state"])
         else:

@@ -3216,6 +3216,7 @@ export class TaskInstanceService {
      * @param data The data for the request.
      * @param data.dagId
      * @param data.dagRunId
+     * @param data.failedTryKind List failed attempts of this kind, including archived tries. Use unclassified for failures with no recorded kind. Requires end_date_gte (inclusive) and end_date_lt (exclusive), at most seven days apart. Defaults to newest end date first.
      * @param data.regionId
      * @param data.regionIndex
      * @param data.loopId Task group id of a loop; matches every instance it produced.
@@ -3285,6 +3286,7 @@ export class TaskInstanceService {
                 dag_run_id: data.dagRunId
             },
             query: {
+                failed_try_kind: data.failedTryKind,
                 region_id: data.regionId,
                 region_index: data.regionIndex,
                 loop_id: data.loopId,

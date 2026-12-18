@@ -244,6 +244,16 @@ export type RegionId1 = string;
 export type Trajectory = number;
 export type ForkedFromRegionId = string;
 export type ResumesFromIndex = number;
+export type Id3 = string;
+export type TryNumber1 = number;
+/**
+ * Cause of a task failure, when Airflow can establish it.
+ *
+ * This interface was referenced by `SupervisorWireSchema`'s JSON-Schema
+ * via the `definition` "TaskFailureKind".
+ */
+export type TaskFailureKind = "infra" | "application" | "timeout" | "manual";
+export type StateReason = string | null;
 export type ExpandedTiCount = number;
 export type TaskRescheduleCount = number;
 export type FirstTaskRescheduleStartDate = string | null;
@@ -479,7 +489,7 @@ export type DagId15 = string;
 export type RunId8 = string;
 export type Type46 = "GetTaskBreadcrumbs";
 export type TiId5 = string;
-export type TryNumber1 = number;
+export type TryNumber2 = number;
 export type Type47 = "GetTaskRescheduleStartDate";
 export type TiId6 = string;
 export type Key8 = string;
@@ -570,7 +580,7 @@ export type LogicalDate6 = string | null;
 export type StartDate5 = string | null;
 export type EndDate4 = string | null;
 export type State4 = string | null;
-export type TryNumber2 = number;
+export type TryNumber3 = number;
 export type MapIndex6 = number | null;
 export type RegionId2 = string | null;
 export type RegionIndex1 = number | null;
@@ -1098,6 +1108,7 @@ export interface TaskCallbackRequest {
 export interface TIRunContext {
   dag_run: DagRun;
   loop?: LoopContext | null;
+  previous_failed_try?: PreviousFailedTry | null;
   expanded_ti_count?: ExpandedTiCount;
   task_reschedule_count?: TaskRescheduleCount;
   first_task_reschedule_start_date?: FirstTaskRescheduleStartDate;
@@ -1129,6 +1140,18 @@ export interface LoopContext {
   trajectory: Trajectory;
   forked_from_region_id?: ForkedFromRegionId;
   resumes_from_index?: ResumesFromIndex;
+}
+/**
+ * The immediately preceding failed attempt at this task coordinate.
+ *
+ * This interface was referenced by `SupervisorWireSchema`'s JSON-Schema
+ * via the `definition` "PreviousFailedTry".
+ */
+export interface PreviousFailedTry {
+  id: Id3;
+  try_number: TryNumber1;
+  failure_kind: TaskFailureKind | null;
+  state_reason: StateReason;
 }
 /**
  * Variable schema for responses with fields that are needed for Runtime.
@@ -1558,7 +1581,7 @@ export interface GetTaskBreadcrumbs {
  */
 export interface GetTaskRescheduleStartDate {
   ti_id: TiId5;
-  try_number?: TryNumber1;
+  try_number?: TryNumber2;
   type?: Type47;
 }
 /**
@@ -1763,7 +1786,7 @@ export interface PreviousTIResponse {
   start_date?: StartDate5;
   end_date?: EndDate4;
   state?: State4;
-  try_number: TryNumber2;
+  try_number: TryNumber3;
   map_index?: MapIndex6;
   region_id?: RegionId2;
   region_index?: RegionIndex1;
@@ -1820,6 +1843,7 @@ export interface RetryTask {
   rendered_map_index?: RenderedMapIndex2;
   retry_delay_seconds?: RetryDelaySeconds;
   retry_reason?: RetryReason;
+  failure_kind?: TaskFailureKind | null;
   type?: Type67;
 }
 /**
@@ -1992,6 +2016,7 @@ export interface TaskState {
   type?: Type82;
   rendered_map_index?: RenderedMapIndex5;
   retry_reason?: RetryReason1;
+  failure_kind?: TaskFailureKind | null;
   loop_decision?: LoopDecisionPayload | null;
 }
 /**

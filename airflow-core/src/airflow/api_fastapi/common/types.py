@@ -20,7 +20,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import Enum
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 from pydantic import (
     AfterValidator,
@@ -34,10 +34,19 @@ from pydantic import (
     model_validator,
 )
 
+from airflow._shared.secrets_masker import redact
 from airflow._shared.timezones import timezone
 
 UtcDateTime = Annotated[AwareDatetime, AfterValidator(lambda d: d.astimezone(timezone.utc))]
 """UTCDateTime is a datetime with timezone information"""
+
+
+def _redact_state_reason(value: str) -> str:
+    # Older producers may not have masked the stored reason.
+    return cast("str", redact(value))
+
+
+MaskedStateReason = Annotated[str, AfterValidator(_redact_state_reason)]
 
 
 def _validate_timedelta_field(td: timedelta | None) -> TimeDelta | None:

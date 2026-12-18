@@ -47,7 +47,11 @@ if __name__ == "__main__":
     ]
     all_non_yaml_files = [file for file in files if not file.endswith(".yaml")]
     print("All non-YAML files:", all_non_yaml_files)
-    all_lint_files = [file for file in files if file.endswith((".js", ".ts", ".tsx"))]
+    all_lint_files = [
+        file
+        for file in files
+        if file.endswith((".js", ".ts", ".tsx")) and not file.startswith("openapi-gen/")
+    ]
     all_ts_files = [file for file in files if file.endswith(".ts") or file.endswith(".tsx")]
     if all_ts_files:
         all_ts_files.append("src/vite-env.d.ts")

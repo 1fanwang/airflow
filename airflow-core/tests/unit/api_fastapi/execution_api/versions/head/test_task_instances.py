@@ -46,7 +46,8 @@ from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql.selectable import Select
 
 from airflow._shared.observability.traces import OverrideableRandomIdGenerator
-from airflow._shared.state import TaskScope
+from airflow._shared.secrets_masker import _secrets_masker, mask_secret
+from airflow._shared.state import TaskFailureKind, TaskScope
 from airflow._shared.timezones import timezone
 from airflow.api_fastapi.auth.tokens import JWTGenerator, JWTValidator
 from airflow.api_fastapi.execution_api.app import lifespan
@@ -615,6 +616,73 @@ def test_previous_ti_for_other_loop_task_returns_latest_pass(client, two_run_loo
 
 
 class TestTIRunState:
+    @pytest.mark.enable_redact
+    @pytest.mark.parametrize("kind", [TaskFailureKind.INFRA, None])
+    def test_previous_failed_try_after_clear(self, client, create_task_instance, session, monkeypatch, kind):
+        masker = _secrets_masker()
+        monkeypatch.setattr(masker, "patterns", set(masker.patterns))
+        monkeypatch.setattr(masker, "replacer", masker.replacer)
+        mask_secret("example-mask-value")
+        ti = create_task_instance(state=State.FAILED, session=session)
+        ti.try_number, ti.failure_kind, ti.retry_reason = 1, kind, "policy: example-mask-value"
+        session.flush()
+
+        def clear_and_start(attempt):
+            clear_task_instances([attempt], session=session)
+            current = session.scalars(
+                select(TaskInstance).where(
+                    TaskInstance.dag_id == ti.dag_id,
+                    TaskInstance.run_id == ti.run_id,
+                    TaskInstance.task_id == ti.task_id,
+                )
+            ).one()
+            current.state = State.QUEUED
+            session.commit()
+            result = client.patch(f"/execution/task-instances/{current.id}/run", json=self.RUN_PAYLOAD)
+            assert result.status_code == 200, result.text
+            return current, result.json()["previous_failed_try"]
+
+        current, previous = clear_and_start(ti)
+        assert previous == {
+            "id": str(ti.id),
+            "try_number": 1,
+            "failure_kind": kind,
+            "state_reason": "policy: ***",
+        }
+        session.refresh(current)
+        assert current.failure_kind is current.retry_reason is None
+        current.state = State.SUCCESS
+        session.flush()
+        _, previous = clear_and_start(current)
+        assert previous is None
+
+    @pytest.mark.parametrize("other_region", [False, True], ids=["other-index", "other-region"])
+    def test_previous_failed_try_never_uses_sibling(
+        self, client, create_task_instance, session, other_region
+    ):
+        ti = create_task_instance(state=State.QUEUED, session=session)
+        region = DynamicRegion.get_or_create(
+            dag_id=ti.dag_id, run_id=ti.run_id, node_id="loop", session=session
+        )
+        session.add(region)
+        session.flush()
+        ti.try_number, ti.region_id, ti.region_index = 2, region.id, 0
+        sibling = TaskInstance(
+            ti.task,
+            ti.dag_version_id,
+            run_id=ti.run_id,
+            region_id=UUID(int=0) if other_region else region.id,
+            region_index=0 if other_region else 1,
+        )
+        sibling.try_number, sibling.state, sibling.retry_reason = 1, State.FAILED, "sibling only"
+        session.add(sibling)
+        session.flush()
+        sibling.archive(reason="retry", session=session)
+        session.commit()
+        response = client.patch(f"/execution/task-instances/{ti.id}/run", json=self.RUN_PAYLOAD)
+        assert response.status_code == 200, response.text
+        assert response.json()["previous_failed_try"] is None
+
     @pytest.mark.parametrize("mapped", [False, True])
     @pytest.mark.parametrize("version", ["2026-06-30", "2026-10-30"])
     def test_startup_loop_context_uses_enclosing_iteration(self, client, session, dag_maker, mapped, version):
@@ -964,6 +1032,7 @@ class TestTIRunState:
                 "team_name": None,
             },
             "task_reschedule_count": 0,
+            "previous_failed_try": None,
             "max_tries": max_tries,
             "should_retry": should_retry,
             "variables": [],
@@ -1625,6 +1694,7 @@ class TestTIRunState:
         assert response.status_code == 200
         assert response.json() == {
             "dag_run": mock.ANY,
+            "previous_failed_try": None,
             "task_reschedule_count": 0,
             "max_tries": 0,
             "should_retry": False,
@@ -1701,6 +1771,7 @@ class TestTIRunState:
         result.pop("start_date")
         assert result == {
             "dag_run": mock.ANY,
+            "previous_failed_try": None,
             "task_reschedule_count": 0,
             "max_tries": 0,
             "should_retry": False,
@@ -4453,6 +4524,41 @@ class TestTIUpdateState:
         assert tih.end_date == DEFAULT_END_DATE
         assert tih.duration == (DEFAULT_END_DATE - DEFAULT_START_DATE).total_seconds()
         assert tih.rendered_map_index == DEFAULT_RENDERED_MAP_INDEX
+
+    @pytest.mark.parametrize("kind", [None, "infra", "application", "timeout"])
+    @pytest.mark.parametrize("state", [State.FAILED, State.UP_FOR_RETRY])
+    def test_worker_failure_kind_stays_on_ending_attempt(
+        self, client, session, create_task_instance, kind, state
+    ):
+        ti = create_task_instance(task_id="worker_failure_kind", state=State.RUNNING)
+        attempt_id = ti.id
+        session.commit()
+
+        response = client.patch(
+            f"/execution/task-instances/{attempt_id}/state",
+            json={
+                "state": state,
+                "end_date": DEFAULT_END_DATE.isoformat(),
+                "failure_kind": kind,
+                "retry_reason": "the worker policy explanation",
+            },
+        )
+
+        assert response.status_code == 204
+        session.expire_all()
+        attempt = session.get(TaskInstance, attempt_id)
+        assert attempt.failure_kind == kind
+        assert attempt.retry_reason == "the worker policy explanation"
+        if state == State.UP_FOR_RETRY:
+            successor = session.scalar(
+                select(TaskInstance).where(
+                    TaskInstance.dag_id == attempt.dag_id,
+                    TaskInstance.task_id == attempt.task_id,
+                    TaskInstance.run_id == attempt.run_id,
+                )
+            )
+            assert successor.id != attempt_id
+            assert successor.failure_kind is None
 
     def test_ti_update_state_retry_clears_rendered_map_index_in_history(
         self, client, session, create_task_instance

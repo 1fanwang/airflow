@@ -26,7 +26,6 @@ from collections.abc import AsyncGenerator, Generator, Sequence
 from typing import TYPE_CHECKING, Annotated, Literal, overload
 
 from fastapi import Depends
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -84,8 +83,7 @@ def bounded_total_entries(
     change a count and only constrains the planner.
     """
     statement = apply_filters_to_select(statement=statement, filters=filters)
-    bounded = statement.order_by(None).limit(EXACT_COUNT_LIMIT).subquery()
-    total = session.scalar(select(func.count()).select_from(bounded)) or 0
+    total = get_query_count(statement.limit(EXACT_COUNT_LIMIT), session=session)
     return total, EXACT_COUNT_LIMIT
 
 

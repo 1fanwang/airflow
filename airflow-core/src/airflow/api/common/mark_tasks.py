@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import lazyload
 
+from airflow._shared.state import TaskFailureKind
 from airflow.models.dagrun import DagRun
 from airflow.models.taskinstance import TaskInstance
 from airflow.utils.session import NEW_SESSION, provide_session
@@ -98,6 +99,7 @@ def set_state(
     if commit:
         tis_altered = list(session.scalars(qry_dag.with_for_update()).all())
         for task_instance in tis_altered:
+            task_instance.failure_kind = TaskFailureKind.MANUAL if state == TaskInstanceState.FAILED else None
             task_instance.set_state(state, session=session)
         session.flush()
     else:

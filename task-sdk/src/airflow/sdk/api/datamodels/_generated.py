@@ -654,21 +654,6 @@ class TIRescheduleStatePayload(BaseModel):
     end_date: Annotated[AwareDatetime, Field(title="End Date")]
 
 
-class TIRetryStatePayload(BaseModel):
-    """
-    Schema for updating TaskInstance to up_for_retry.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    state: Annotated[Literal["up_for_retry"], Field(title="State")] = "up_for_retry"
-    end_date: Annotated[AwareDatetime, Field(title="End Date")]
-    rendered_map_index: Annotated[str | None, Field(title="Rendered Map Index")] = None
-    retry_delay_seconds: Annotated[float | None, Field(title="Retry Delay Seconds")] = None
-    retry_reason: Annotated[str | None, Field(title="Retry Reason")] = None
-
-
 class TISkippedDownstreamTasksStatePayload(BaseModel):
     """
     Schema for updating downstream tasks to a skipped state.
@@ -714,6 +699,17 @@ class TaskBreadcrumbsResponse(BaseModel):
     """
 
     breadcrumbs: Annotated[list[dict[str, Any]], Field(title="Breadcrumbs")]
+
+
+class TaskFailureKind(str, Enum):
+    """
+    Cause of a task failure, when Airflow can establish it.
+    """
+
+    INFRA = "infra"
+    APPLICATION = "application"
+    TIMEOUT = "timeout"
+    MANUAL = "manual"
 
 
 class TaskInstance(BaseModel):
@@ -1126,6 +1122,33 @@ class LiteralArgBinding(BaseModel):
     from_default: Annotated[bool | None, Field(title="From Default")] = False
 
 
+class PreviousFailedTry(BaseModel):
+    """
+    The immediately preceding failed attempt at this task coordinate.
+    """
+
+    id: Annotated[UUID, Field(title="Id")]
+    try_number: Annotated[int, Field(title="Try Number")]
+    failure_kind: TaskFailureKind | None
+    state_reason: Annotated[str | None, Field(title="State Reason")]
+
+
+class TIRetryStatePayload(BaseModel):
+    """
+    Schema for updating TaskInstance to up_for_retry.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    state: Annotated[Literal["up_for_retry"], Field(title="State")] = "up_for_retry"
+    end_date: Annotated[AwareDatetime, Field(title="End Date")]
+    rendered_map_index: Annotated[str | None, Field(title="Rendered Map Index")] = None
+    retry_delay_seconds: Annotated[float | None, Field(title="Retry Delay Seconds")] = None
+    retry_reason: Annotated[str | None, Field(title="Retry Reason")] = None
+    failure_kind: TaskFailureKind | None = None
+
+
 class TITerminalStatePayload(BaseModel):
     """
     Report a terminal outcome other than SUCCESS, or acknowledge server-requested termination.
@@ -1138,6 +1161,7 @@ class TITerminalStatePayload(BaseModel):
     end_date: Annotated[AwareDatetime, Field(title="End Date")]
     rendered_map_index: Annotated[str | None, Field(title="Rendered Map Index")] = None
     retry_reason: Annotated[str | None, Field(title="Retry Reason")] = None
+    failure_kind: TaskFailureKind | None = None
     hostname: Annotated[str | None, Field(title="Hostname")] = None
     pid: Annotated[int | None, Field(title="Pid")] = None
     loop_decision: LoopDecisionPayload | None = None
@@ -1263,6 +1287,7 @@ class TIRunContext(BaseModel):
 
     dag_run: DagRun
     loop: LoopContext | None = None
+    previous_failed_try: PreviousFailedTry | None = None
     expanded_ti_count: Annotated[int | None, Field(title="Expanded Ti Count")] = None
     task_reschedule_count: Annotated[int | None, Field(title="Task Reschedule Count")] = 0
     first_task_reschedule_start_date: Annotated[
