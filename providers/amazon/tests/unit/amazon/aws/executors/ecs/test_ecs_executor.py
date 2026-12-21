@@ -450,6 +450,7 @@ class TestAwsEcsExecutor:
         workload.ti = mock.Mock(spec=TaskInstance)
         workload.ti.id = uuid4()
         workload.ti.key = mock_airflow_key()
+        workload.ti.execution_id = None
         tags_exec_config = [{"key": "FOO", "value": "BAR"}]
         workload.ti.executor_config = {"tags": tags_exec_config}
         ser_workload = json.dumps({"test_key": "test_value"})
@@ -1325,6 +1326,7 @@ class TestAwsEcsExecutor:
 
         for idx, task in enumerate(orphaned_tasks):
             task.try_number = 1
+            task.execution_id = None
             task.key = mock.Mock(spec=TaskInstanceKey)
             task.queue = "default"
             task.executor_config = {}
@@ -2506,6 +2508,7 @@ class TestTaskIdentity:
         ti = mock.Mock(
             spec=TaskInstance,
             id=source.id,
+            execution_id=None,
             key=source.key,
             state=TaskInstanceState.RUNNING,
             try_number=source.try_number,
@@ -2654,7 +2657,9 @@ class TestFailureCause:
             and started
             and stop_code == "SpotInterruption"
         ):
-            assert marker == WorkerDisruption(key, self.queued_dttm)
+            assert marker == WorkerDisruption(
+                key, self.queued_dttm, ARN1 if ecs_executor._core_binds_execution_recovery() else None
+            )
         else:
             assert marker is None
         info = mock_executor.get_task_failure_info(key)
@@ -2757,7 +2762,9 @@ class TestFailureCause:
         mock_executor.sync_running_workloads()
         assert mock_executor.get_event_buffer()[key] == (
             TaskInstanceState.FAILED,
-            WorkerDisruption(key, self.queued_dttm),
+            WorkerDisruption(
+                key, self.queued_dttm, ARN2 if ecs_executor._core_binds_execution_recovery() else None
+            ),
         )
 
     @pytest.mark.skipif(
@@ -2789,7 +2796,11 @@ class TestFailureCause:
             mock_executor.sync_running_workloads()
             assert mock_executor.get_event_buffer()[key] == (
                 TaskInstanceState.FAILED,
-                WorkerDisruption(key, workload.ti.queued_dttm),
+                WorkerDisruption(
+                    key,
+                    workload.ti.queued_dttm,
+                    second_arn if ecs_executor._core_binds_execution_recovery() else None,
+                ),
             )
 
     @pytest.mark.skipif(
@@ -2817,7 +2828,9 @@ class TestFailureCause:
 
         assert mock_executor.get_event_buffer()[key] == (
             TaskInstanceState.FAILED,
-            WorkerDisruption(key, self.queued_dttm),
+            WorkerDisruption(
+                key, self.queued_dttm, ARN1 if ecs_executor._core_binds_execution_recovery() else None
+            ),
         )
 
     def test_execution_recovery_capability_requires_core_verification_contract(self, monkeypatch):
