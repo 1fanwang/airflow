@@ -76,6 +76,7 @@ class EcsQueuedTask:
     attempt_number: int
     next_attempt_time: datetime.datetime
     throttled_attempts: int = 0
+    queued_dttm: datetime.datetime | None = None
 
 
 @dataclass
@@ -178,6 +179,7 @@ class EcsTaskCollection:
         self.tasks: dict[str, EcsExecutorTask] = {}
         self.key_to_failure_counts: dict[WorkloadKey, int] = defaultdict(int)
         self.key_to_task_info: dict[WorkloadKey, EcsTaskInfo] = {}
+        self.queued_dttm_by_arn: dict[str, datetime.datetime] = {}
 
     def add_task(
         self,
@@ -187,14 +189,24 @@ class EcsTaskCollection:
         airflow_cmd: CommandType,
         exec_config: ExecutorConfigType,
         attempt_number: int,
+        *,
+        queued_dttm: datetime.datetime | None = None,
     ):
         """Add a task to the collection."""
         arn = task.task_arn
+        if arn in self.arn_to_key:
+            # Two submissions claiming the same physical task cannot attest to its dispatch.
+            self.pop_by_key(self.arn_to_key[arn])
+            queued_dttm = None
+        if airflow_task_key in self.key_to_arn:
+            self.pop_by_key(airflow_task_key)
         self.tasks[arn] = task
         self.key_to_arn[airflow_task_key] = arn
         self.arn_to_key[arn] = airflow_task_key
         self.key_to_task_info[airflow_task_key] = EcsTaskInfo(airflow_cmd, queue, exec_config)
         self.key_to_failure_counts[airflow_task_key] = attempt_number
+        if queued_dttm is not None:
+            self.queued_dttm_by_arn[arn] = queued_dttm
 
     def update_task(self, task: EcsExecutorTask):
         """Update the state of the given task based on task ARN."""
@@ -217,6 +229,7 @@ class EcsTaskCollection:
         del self.key_to_task_info[task_key]
         del self.arn_to_key[arn]
         del self.tasks[arn]
+        self.queued_dttm_by_arn.pop(arn, None)
         if task_key in self.key_to_failure_counts:
             del self.key_to_failure_counts[task_key]
         return task

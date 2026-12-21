@@ -130,8 +130,17 @@ When a task fails on its last ECS attempt, the ECS Executor reports the ``stopCo
 task as the failure reason, on Airflow versions that accept failure causes from executors. ECS sets
 ``SpotInterruption`` when Spot capacity is unavailable or reclaimed, so that code is also reported as
 an ``infra`` failure. Other stop codes leave the failure kind unset. Failure listeners receive both
-values; the ``ti_failures`` and ``operator_failures`` metrics carry only the kind. Reporting a cause
-does not change retries.
+values; the ``ti_failures`` and ``operator_failures`` metrics carry only the kind. A failure cause
+alone does not change retries.
+
+On Airflow versions that support worker disruption reports, the executor can also confirm that ECS
+interrupted a running Airflow worker. It matches the stopped task ARN to the original Airflow attempt
+UUID and queue timestamp from submission, and requires ``SpotInterruption``, ``startedAt``, and a
+failed exit from the configured worker container. A replacement try requires the task to opt in with
+``allow_infra_retries=True`` and the scheduler to have budget under ``[core] max_infra_retries``.
+A Spot capacity shortage before startup, a failed sidecar alone, or a callback cannot qualify.
+Adopted tasks, multi-task submissions and caller-supplied ``clientToken`` values do not prove which
+dispatch started the worker. ECS still uses ``max_run_task_attempts`` first.
 
 The provider exposes ``EcsFailureReason.SPOT_INTERRUPTION`` from
 ``airflow.providers.amazon.aws.executors.ecs.ecs_executor`` as a ``StrEnum``. Its wire value remains

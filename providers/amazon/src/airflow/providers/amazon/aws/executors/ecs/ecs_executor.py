@@ -72,12 +72,15 @@ if _SUPPORTS_FAILURE_CAUSE:
     from airflow.executors.workloads.types import TaskInstanceUuid
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from sqlalchemy.orm import Session
 
     from airflow.executors import workloads
     from airflow.models.taskinstance import TaskInstance
     from airflow.providers.amazon.aws.executors.ecs.utils import (
         CommandType,
+        EcsExecutorTask,
         ExecutorConfigType,
     )
 
@@ -369,11 +372,19 @@ class AwsEcsExecutor(BaseExecutor):
 
         if describe_tasks_response["failures"]:
             for failure in describe_tasks_response["failures"]:
-                self.__handle_failed_workload(failure["arn"], failure["reason"])
+                if self._is_active_arn(failure.get("arn")):
+                    self.__handle_failed_workload(failure["arn"], failure["reason"])
 
         updated_tasks = describe_tasks_response["tasks"]
         for task in updated_tasks:
-            self.__update_running_workload(task)
+            if self._is_active_arn(task.task_arn):
+                self.__update_running_workload(task)
+
+    def _is_active_arn(self, arn: str | None) -> bool:
+        if arn and arn in self.active_workers.arn_to_key:
+            return True
+        self.log.warning("Ignoring ECS status with no matching active task ARN: %s", arn)
+        return False
 
     def __update_running_workload(self, task):
         self.active_workers.update_task(task)
@@ -384,9 +395,7 @@ class AwsEcsExecutor(BaseExecutor):
         # Mark finished tasks as either a success/failure.
         if task_state == State.FAILED or task_state == State.REMOVED:
             self.__log_container_failures(task_arn=task.task_arn)
-            self.__handle_failed_workload(
-                task_arn=task.task_arn, reason=task.stopped_reason, stop_code=task.stop_code
-            )
+            self.__handle_failed_workload(task.task_arn, task.stopped_reason, task)
         elif task_state == State.SUCCESS:
             self.log.debug(
                 "Airflow workload %s marked as %s after running on ECS Task (arn) %s",
@@ -427,7 +436,7 @@ class AwsEcsExecutor(BaseExecutor):
             )
 
     def __handle_failed_workload(
-        self, task_arn: str, reason: str | None, stop_code: str | None = None
+        self, task_arn: str, reason: str | None, stopped_task: EcsExecutorTask | None = None
     ) -> None:
         """
         If an API failure occurs, the workload is rescheduled.
@@ -443,6 +452,7 @@ class AwsEcsExecutor(BaseExecutor):
         queue = task_info.queue
         exec_info = task_info.config
         failure_count = self.active_workers.failure_count_by_key(task_key)
+        queued_dttm = self.active_workers.queued_dttm_by_arn.get(task_arn)
         if int(failure_count) < int(self.max_run_task_attempts):
             self.log.warning(
                 "Airflow workload %s failed due to %s. Failure %s out of %s occurred on %s. Rescheduling.",
@@ -460,6 +470,7 @@ class AwsEcsExecutor(BaseExecutor):
                     exec_info,
                     failure_count + 1,
                     timezone.utcnow() + calculate_next_attempt_delay(failure_count),
+                    queued_dttm=queued_dttm,
                 )
             )
         else:
@@ -468,19 +479,35 @@ class AwsEcsExecutor(BaseExecutor):
                 task_key,
                 failure_count,
             )
-            if _SUPPORTS_FAILURE_CAUSE and isinstance(task_key, (TaskInstanceUuid, TaskInstanceKey)):
-                failure_kind: TaskFailureKind | None = None
-                if stop_code == EcsFailureReason.SPOT_INTERRUPTION:
-                    failure_kind = TaskFailureKind.INFRA
-                    stop_code = EcsFailureReason.SPOT_INTERRUPTION
-                self.fail(
-                    key=task_key,
-                    failure_kind=failure_kind,
-                    reason=stop_code,
-                )
-            else:
-                self.fail(task_key)
+            self._report_failed_workload(task_key, stopped_task, queued_dttm)
         self.active_workers.pop_by_key(task_key)
+
+    def _report_failed_workload(
+        self, key: WorkloadKey, task: EcsExecutorTask | None, queued_dttm: datetime | None
+    ) -> None:
+        if not _SUPPORTS_FAILURE_CAUSE or not isinstance(key, (TaskInstanceUuid, TaskInstanceKey)):
+            self.fail(key)
+            return
+
+        stop_code = task.stop_code if task else None
+        failure_kind: TaskFailureKind | None = None
+        if task and stop_code == EcsFailureReason.SPOT_INTERRUPTION:
+            stop_code = EcsFailureReason.SPOT_INTERRUPTION
+            failure_kind = TaskFailureKind.INFRA
+            report_disruption = getattr(self, "fail_for_worker_disruption", None)
+            if (
+                report_disruption is not None
+                and isinstance(key, TaskInstanceUuid)
+                and queued_dttm is not None
+                and task.last_status == "STOPPED"
+                and task.started_at
+                and any(
+                    c["name"] == self.container_name and c.get("exit_code", 0) != 0 for c in task.containers
+                )
+            ):
+                report_disruption(key=key, queued_dttm=queued_dttm, reason=stop_code)
+                return
+        self.fail(key=key, failure_kind=failure_kind, reason=stop_code)
 
     def attempt_workload_runs(self):
         """
@@ -603,7 +630,21 @@ class AwsEcsExecutor(BaseExecutor):
             )
         else:
             task = run_task_response["tasks"][0]
-            self.active_workers.add_task(task, task_key, queue, cmd, exec_config, attempt_number)
+            # A caller-supplied idempotency token can return an ARN from an earlier dispatch.
+            unambiguous_launch = (
+                len(run_task_response["tasks"]) == 1
+                and "clientToken" not in self.run_task_kwargs
+                and "clientToken" not in exec_config
+            )
+            self.active_workers.add_task(
+                task,
+                task_key,
+                queue,
+                cmd,
+                exec_config,
+                attempt_number,
+                queued_dttm=ecs_task.queued_dttm if unambiguous_launch else None,
+            )
             self.running_state(task_key, task.task_arn)
 
     def _run_task(
@@ -654,20 +695,22 @@ class AwsEcsExecutor(BaseExecutor):
         """Save the workload to be executed in the next sync by inserting the commands into a queue."""
         if executor_config and ("name" in executor_config or "command" in executor_config):
             raise ValueError('Executor Config should never override "name" or "command"')
+        queued_dttm = None
         if len(command) == 1:
             from airflow.executors import workloads
 
-            if isinstance(command[0], workloads.ExecuteTask) or (
-                AIRFLOW_V_3_3_PLUS and isinstance(command[0], workloads.ExecuteCallback)
-            ):
-                command = self._serialize_workload_to_command(command[0])
-            else:
-                raise ValueError(
-                    f"EcsExecutor doesn't know how to handle workload of type: {type(command[0])}"
-                )
+            workload = command[0]
+            if isinstance(workload, workloads.ExecuteTask):
+                if _SUPPORTS_FAILURE_CAUSE and isinstance(key, TaskInstanceUuid) and key.id == workload.ti.id:
+                    queued_dttm = getattr(workload.ti, "queued_dttm", None)
+            elif not (AIRFLOW_V_3_3_PLUS and isinstance(workload, workloads.ExecuteCallback)):
+                raise ValueError(f"EcsExecutor doesn't know how to handle workload of type: {type(workload)}")
+            command = self._serialize_workload_to_command(workload)
 
         self.pending_workloads.append(
-            EcsQueuedTask(key, command, queue, executor_config or {}, 1, timezone.utcnow())
+            EcsQueuedTask(
+                key, command, queue, executor_config or {}, 1, timezone.utcnow(), queued_dttm=queued_dttm
+            )
         )
 
     def end(self, heartbeat_interval=10):
