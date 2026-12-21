@@ -145,7 +145,8 @@ dispatch started the worker. ECS still uses ``max_run_task_attempts`` first.
 On cores that ask the executor to verify a disruption (``is_verified_worker_disruption``), the executor accepts it
 only when the attempt key, the queue timestamp and the task ARN match the evidence it retained at the confirmed
 stop. Evidence is dropped when the same key is dispatched again, so a late stop of an older task cannot
-authorize a new dispatch. The separate ``supports_task_execution_recovery`` capability stays off.
+authorize a new dispatch. The executor advertises ``supports_task_execution_recovery`` only on a core that provides this verification and
+the ``worker_id`` argument; on any other core it stays off.
 
 The provider exposes ``EcsFailureReason.SPOT_INTERRUPTION`` from
 ``airflow.providers.amazon.aws.executors.ecs.ecs_executor`` as a ``StrEnum``. Its wire value remains

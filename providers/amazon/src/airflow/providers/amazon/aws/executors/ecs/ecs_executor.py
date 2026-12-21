@@ -72,6 +72,18 @@ if _SUPPORTS_FAILURE_CAUSE:
     from airflow.executors.base_executor import TaskFailureKind
     from airflow.executors.workloads.types import TaskInstanceUuid
 
+
+def _core_binds_execution_recovery() -> bool:
+    """Return whether the core can verify a disruption against this executor's own dispatch evidence."""
+    helper = getattr(BaseExecutor, "fail_for_worker_disruption", None)
+    return (
+        helper is not None
+        and hasattr(BaseExecutor, "is_verified_worker_disruption")
+        and hasattr(BaseExecutor, "supports_task_execution_recovery")
+        and "worker_id" in inspect.signature(helper).parameters
+    )
+
+
 if TYPE_CHECKING:
     from datetime import datetime
 
@@ -135,6 +147,9 @@ class AwsEcsExecutor(BaseExecutor):
 
     supports_multi_team: bool = True
     supports_task_instance_uuid = hasattr(BaseExecutor, "get_task_key")
+    # Submission keeps the key, queue timestamp and RunTask ARN together, adoption never carries a timestamp,
+    # and only a confirmed terminal stop of that exact ARN is attested by is_verified_worker_disruption.
+    supports_task_execution_recovery = supports_task_instance_uuid and _core_binds_execution_recovery()
 
     if AIRFLOW_V_3_4_PLUS:
         supported_workload_types: frozenset[WorkloadType] = frozenset(
@@ -518,9 +533,7 @@ class AwsEcsExecutor(BaseExecutor):
     @staticmethod
     def _worker_id_kwargs(task: EcsExecutorTask) -> dict[str, str]:
         # Older cores without worker_id in the helper must keep working.
-        if "worker_id" in inspect.signature(BaseExecutor.fail_for_worker_disruption).parameters:
-            return {"worker_id": task.task_arn}
-        return {}
+        return {"worker_id": task.task_arn} if _core_binds_execution_recovery() else {}
 
     def is_verified_worker_disruption(self, info) -> bool:
         """Accept a disruption only if it matches the retained dispatch and ARN of a confirmed stop."""

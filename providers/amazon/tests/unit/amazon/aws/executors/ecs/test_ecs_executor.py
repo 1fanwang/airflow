@@ -2819,7 +2819,16 @@ class TestFailureCause:
             TaskInstanceState.FAILED,
             WorkerDisruption(key, self.queued_dttm),
         )
-        assert not mock_executor.supports_task_execution_recovery
+
+    def test_execution_recovery_capability_requires_core_verification_contract(self, monkeypatch):
+        contract = hasattr(BaseExecutor, "is_verified_worker_disruption") and hasattr(
+            BaseExecutor, "supports_task_execution_recovery"
+        )
+        assert AwsEcsExecutor.supports_task_execution_recovery is bool(
+            contract and AwsEcsExecutor.supports_task_instance_uuid
+        )
+        monkeypatch.delattr(BaseExecutor, "is_verified_worker_disruption", raising=False)
+        assert not ecs_executor._core_binds_execution_recovery()
 
     @pytest.mark.skipif(
         not hasattr(BaseExecutor, "is_verified_worker_disruption"), reason="Requires disruption verification"
@@ -2879,7 +2888,6 @@ class TestFailureCause:
         mock_executor.sync_running_workloads()
 
         assert not mock_executor.is_verified_worker_disruption(WorkerDisruption(key, self.queued_dttm, ARN1))
-        assert not mock_executor.supports_task_execution_recovery
 
     @pytest.mark.parametrize("stop_code", ["SpotInterruption", "FutureStopCode", None])
     def test_core_without_cause_contract_gets_plain_fail(
