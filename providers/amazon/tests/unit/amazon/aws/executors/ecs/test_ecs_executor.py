@@ -2792,6 +2792,35 @@ class TestFailureCause:
                 WorkerDisruption(key, workload.ti.queued_dttm),
             )
 
+    @pytest.mark.skipif(
+        not hasattr(TaskInstanceUuid, "for_execution"), reason="Requires replacement execution identities"
+    )
+    def test_replacement_execution_key_is_preserved_through_dispatch_and_report(
+        self, mock_executor, task_identity_workloads
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        workload.ti.execution_id = uuid4()
+        key = TaskInstanceUuid.for_execution(workload.ti.id, workload.ti.execution_id)
+        assert key.execution_id != key.id
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        self._launch_on_ecs(mock_executor, ARN1)
+        assert mock_executor.get_event_buffer()[key] == (TaskInstanceState.RUNNING, ARN1)
+
+        mock_executor.max_run_task_attempts = "1"
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped_task("SpotInterruption", started=True)],
+            "failures": [],
+        }
+        mock_executor.sync_running_workloads()
+
+        assert mock_executor.get_event_buffer()[key] == (
+            TaskInstanceState.FAILED,
+            WorkerDisruption(key, self.queued_dttm),
+        )
+        assert not mock_executor.supports_task_execution_recovery
+
     @pytest.mark.parametrize("stop_code", ["SpotInterruption", "FutureStopCode", None])
     def test_core_without_cause_contract_gets_plain_fail(
         self,
