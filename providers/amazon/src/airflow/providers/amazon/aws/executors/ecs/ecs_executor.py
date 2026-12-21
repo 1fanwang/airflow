@@ -23,6 +23,7 @@ Each Airflow task gets delegated out to an Amazon ECS Task.
 
 from __future__ import annotations
 
+import inspect
 import time
 import warnings
 from collections import deque
@@ -149,6 +150,8 @@ class AwsEcsExecutor(BaseExecutor):
         super().__init__(*args, **kwargs)
         self.active_workers: EcsTaskCollection = EcsTaskCollection()
         self.pending_workloads: deque = deque()
+        # Dispatch evidence retained at the confirmed stop: key -> (queued_dttm, physical task ARN).
+        self._confirmed_disruptions: dict[TaskInstanceUuid, tuple[datetime, str]] = {}
 
         # Check if self has the ExecutorConf set on the self.conf attribute, and if not, set it to the global
         # configuration object. This allows the changes to be backwards compatible with older versions of
@@ -505,9 +508,27 @@ class AwsEcsExecutor(BaseExecutor):
                     c["name"] == self.container_name and c.get("exit_code", 0) != 0 for c in task.containers
                 )
             ):
-                report_disruption(key=key, queued_dttm=queued_dttm, reason=stop_code)
+                self._confirmed_disruptions[key] = (queued_dttm, task.task_arn)
+                report_disruption(
+                    key=key, queued_dttm=queued_dttm, reason=stop_code, **self._worker_id_kwargs(task)
+                )
                 return
         self.fail(key=key, failure_kind=failure_kind, reason=stop_code)
+
+    @staticmethod
+    def _worker_id_kwargs(task: EcsExecutorTask) -> dict[str, str]:
+        # Older cores without worker_id in the helper must keep working.
+        if "worker_id" in inspect.signature(BaseExecutor.fail_for_worker_disruption).parameters:
+            return {"worker_id": task.task_arn}
+        return {}
+
+    def is_verified_worker_disruption(self, info) -> bool:
+        """Accept a disruption only if it matches the retained dispatch and ARN of a confirmed stop."""
+        retained = self._confirmed_disruptions.get(info.attempt)
+        if retained is None:
+            return False
+        queued_dttm, task_arn = retained
+        return info.queued_dttm == queued_dttm and info.worker_id in (None, task_arn)
 
     def attempt_workload_runs(self):
         """
@@ -645,6 +666,9 @@ class AwsEcsExecutor(BaseExecutor):
                 attempt_number,
                 queued_dttm=ecs_task.queued_dttm if unambiguous_launch else None,
             )
+            if isinstance(task_key, TaskInstanceUuid):
+                # A new dispatch of this key retires any evidence from an earlier physical task.
+                self._confirmed_disruptions.pop(task_key, None)
             self.running_state(task_key, task.task_arn)
 
     def _run_task(

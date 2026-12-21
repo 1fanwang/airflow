@@ -2821,6 +2821,66 @@ class TestFailureCause:
         )
         assert not mock_executor.supports_task_execution_recovery
 
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "is_verified_worker_disruption"), reason="Requires disruption verification"
+    )
+    def test_disruption_is_verified_only_against_retained_dispatch(
+        self, mock_executor, task_identity_workloads
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        key = TaskInstanceUuid(workload.ti.id)
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        self._launch_on_ecs(mock_executor, ARN1)
+        mock_executor.get_event_buffer()
+        assert not mock_executor.is_verified_worker_disruption(WorkerDisruption(key, self.queued_dttm, ARN1))
+
+        mock_executor.max_run_task_attempts = "1"
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped_task("SpotInterruption", started=True)],
+            "failures": [],
+        }
+        mock_executor.sync_running_workloads()
+
+        _, marker = mock_executor.get_event_buffer()[key]
+        assert mock_executor.is_verified_worker_disruption(marker)
+        stale = self.queued_dttm - dt.timedelta(minutes=1)
+        assert not mock_executor.is_verified_worker_disruption(WorkerDisruption(key, stale, marker.worker_id))
+        assert not mock_executor.is_verified_worker_disruption(WorkerDisruption(key, self.queued_dttm, ARN2))
+        assert not mock_executor.is_verified_worker_disruption(
+            WorkerDisruption(TaskInstanceUuid(uuid4()), self.queued_dttm, marker.worker_id)
+        )
+
+        workload.ti.queued_dttm = self.queued_dttm + dt.timedelta(minutes=1)
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        self._launch_on_ecs(mock_executor, ARN2)
+        assert not mock_executor.is_verified_worker_disruption(marker)
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "is_verified_worker_disruption"), reason="Requires disruption verification"
+    )
+    @pytest.mark.parametrize("stop_code", ["TerminationNotice", "FutureStopCode"])
+    def test_unconfirmed_stop_retains_no_verification(
+        self, mock_executor, task_identity_workloads, stop_code
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        key = TaskInstanceUuid(workload.ti.id)
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        self._launch_on_ecs(mock_executor, ARN1)
+        mock_executor.max_run_task_attempts = "1"
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped_task(stop_code, started=True)],
+            "failures": [],
+        }
+        mock_executor.sync_running_workloads()
+
+        assert not mock_executor.is_verified_worker_disruption(WorkerDisruption(key, self.queued_dttm, ARN1))
+        assert not mock_executor.supports_task_execution_recovery
+
     @pytest.mark.parametrize("stop_code", ["SpotInterruption", "FutureStopCode", None])
     def test_core_without_cause_contract_gets_plain_fail(
         self,
