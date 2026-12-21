@@ -128,6 +128,7 @@ class SerializedBaseOperator(DAGNode):
     render_template_as_native_obj: bool | None = None
     resources: dict[str, Any] | None = None
     retries: int = 0
+    allow_infra_retries: bool = False
     retry_delay: datetime.timedelta = datetime.timedelta(seconds=300)
     retry_exponential_backoff: float = 0
     has_retry_policy: bool = False
@@ -180,6 +181,7 @@ class SerializedBaseOperator(DAGNode):
                 "_logger_name",
                 "_needs_expansion",
                 "_task_display_name",
+                "allow_infra_retries",
                 "allow_nested_operators",
                 "depends_on_past",
                 "do_xcom_push",

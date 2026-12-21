@@ -44,7 +44,7 @@ from airflow.executors.workloads import WorkloadType
 from airflow.executors.workloads.callback import ExecuteCallback
 from airflow.executors.workloads.connection_test import TestConnection
 from airflow.executors.workloads.task import ExecuteTask, TaskInstanceDTO
-from airflow.executors.workloads.types import TaskInstanceUuid, state_class_for_key
+from airflow.executors.workloads.types import TaskInstanceUuid, WorkerDisruption, state_class_for_key
 from airflow.models import Log
 from airflow.models.taskinstancekey import TaskInstanceKey
 from airflow.observability.metrics import stats_utils
@@ -794,6 +794,14 @@ class BaseExecutor(LoggingMixin):
                 # Mask before truncating: a secret can straddle the column boundary.
                 reason = str(redact(reason))[:RETRY_REASON_MAX_LENGTH]
             self._task_failure_info[key] = failure_kind, reason
+
+    def fail_for_worker_disruption(
+        self, key: TaskInstanceUuid, *, queued_dttm: datetime, reason: str
+    ) -> None:
+        """Report confirmed worker loss with the queue timestamp captured at dispatch, not at delivery."""
+        self.fail(
+            key, info=WorkerDisruption(key, queued_dttm), failure_kind=TaskFailureKind.INFRA, reason=reason
+        )
 
     def success(self, key: WorkloadKey, info=None) -> None:
         """

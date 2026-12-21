@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -49,6 +50,7 @@ class TaskInstanceDTO(TaskInstance):
     priority_weight: int
 
     external_executor_id: str | None = Field(default=None, exclude=True)
+    queued_dttm: datetime | None = Field(default=None, exclude=True)
     executor_config: dict | None = Field(default=None, exclude=True)
 
     @property

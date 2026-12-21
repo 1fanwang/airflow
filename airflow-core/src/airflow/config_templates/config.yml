@@ -363,6 +363,16 @@ core:
       type: integer
       example: ~
       default: "0"
+    max_infra_retries:
+      description: |
+        Maximum numbered replacement attempts per task instance in a Dag run after executor-confirmed
+        worker disruption. A task must opt in with ``allow_infra_retries=True``, even if it has ordinary
+        retries. ``0`` disables all grants. Only actual grants count; a manual clear does not refund them.
+      version_added: 3.5.0
+      type: integer
+      example: ~
+      default: "0"
+      see_also: ":ref:`concepts:infrastructure-retries`"
     default_task_retry_delay:
       description: |
         The number of seconds each task is going to wait by default between retries. Can be overridden at

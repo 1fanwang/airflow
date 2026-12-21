@@ -27,6 +27,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import object_session
 
+from airflow._shared.timezones import timezone
 from airflow.api_fastapi.auth.tokens import JWTGenerator
 from airflow.executors import workloads
 from airflow.executors.workloads import TaskInstance, TaskInstanceDTO, WorkloadType, base as workloads_base
@@ -353,6 +354,7 @@ def test_execute_task_carries_persisted_legacy_coordinates(dag_maker, session, m
         EmptyOperator(task_id="task")
     ti = dag_maker.create_dagrun().task_instances[0]
     ti.map_index = map_index
+    ti.queued_dttm = timezone.utcnow()
     session.flush()
 
     workload = ExecuteTask.make(
@@ -361,6 +363,8 @@ def test_execute_task_carries_persisted_legacy_coordinates(dag_maker, session, m
         bundle_info=BundleInfo(name="dags-folder", version=None),
     )
     received = GeneratedTaskInstance.model_validate_json(workload.ti.model_dump_json())
+    assert workload.ti.queued_dttm == ti.queued_dttm
+    assert "queued_dttm" not in workload.ti.model_dump()
 
     assert received.region_id is None
     assert received.region_index is None

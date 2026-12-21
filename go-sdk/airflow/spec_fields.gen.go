@@ -41,6 +41,7 @@ var dagSpecFields = map[string]schemaField{
 
 // taskSpecFields holds the key and the schema default of each field of TaskSpec.
 var taskSpecFields = map[string]schemaField{
+	"AllowInfraRetries":                {key: "allow_infra_retries", schemaDefault: false},
 	"DependsOnPast":                    {key: "depends_on_past", schemaDefault: false},
 	"DoXComPush":                       {key: "do_xcom_push", schemaDefault: true},
 	"DocMD":                            {key: "doc_md"},
