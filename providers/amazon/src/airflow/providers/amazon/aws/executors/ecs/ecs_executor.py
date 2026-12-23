@@ -165,7 +165,7 @@ class AwsEcsExecutor(BaseExecutor):
         super().__init__(*args, **kwargs)
         self.active_workers: EcsTaskCollection = EcsTaskCollection()
         self.pending_workloads: deque = deque()
-        # Dispatch evidence retained at the confirmed stop: key -> (queued_dttm, physical task ARN).
+        # Dispatch evidence from a confirmed stop, kept until its event is consumed: key -> (queued_dttm, ARN).
         self._confirmed_disruptions: dict[TaskInstanceUuid, tuple[datetime, str]] = {}
 
         # Check if self has the ExecutorConf set on the self.conf attribute, and if not, set it to the global
@@ -353,6 +353,7 @@ class AwsEcsExecutor(BaseExecutor):
             self.attempts_since_last_successful_connection = 0
 
     def sync(self):
+        self._retire_consumed_disruptions()
         if not self.IS_BOTO_CONNECTION_HEALTHY:
             exponential_backoff_retry(
                 self.last_connection_reload,
@@ -534,6 +535,12 @@ class AwsEcsExecutor(BaseExecutor):
     def _worker_id_kwargs(task: EcsExecutorTask) -> dict[str, str]:
         # Older cores without worker_id in the helper must keep working.
         return {"worker_id": task.task_arn} if _core_binds_execution_recovery() else {}
+
+    def _retire_consumed_disruptions(self) -> None:
+        # The scheduler drains events after each heartbeat and returns only those it could not process,
+        # so evidence whose event has left the buffer is never checked again.
+        for key in self._confirmed_disruptions.keys() - self.event_buffer.keys():
+            del self._confirmed_disruptions[key]
 
     def is_verified_worker_disruption(self, info) -> bool:
         """Accept a disruption only if it matches the retained dispatch and ARN of a confirmed stop."""

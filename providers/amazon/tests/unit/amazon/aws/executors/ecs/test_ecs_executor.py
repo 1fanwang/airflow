@@ -2932,3 +2932,32 @@ class TestFailureCause:
         mock_executor.sync_running_workloads()
 
         assert failed == [(key, None)]
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
+    )
+    def test_disruption_evidence_is_kept_only_until_its_event_is_consumed(
+        self, mock_executor, task_identity_workloads
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        key = TaskInstanceUuid(workload.ti.id)
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        self._launch_on_ecs(mock_executor, ARN1)
+        mock_executor.get_event_buffer()
+        mock_executor.max_run_task_attempts = "1"
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped_task("SpotInterruption", started=True)],
+            "failures": [],
+        }
+        mock_executor.sync()
+
+        # The scheduler returns an event it could not process to the buffer.
+        mock_executor.event_buffer[key] = mock_executor.get_event_buffer()[key]
+        mock_executor.sync()
+        assert key in mock_executor._confirmed_disruptions
+
+        mock_executor.get_event_buffer()
+        mock_executor.sync()
+        assert key not in mock_executor._confirmed_disruptions
