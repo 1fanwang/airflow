@@ -2601,6 +2601,12 @@ class TestFailureCause:
         executor.ecs.describe_tasks.return_value = {"tasks": [ecs_task], "failures": []}
         executor.sync_running_workloads()
 
+    @staticmethod
+    def _disruption(key: TaskInstanceUuid, queued_dttm: dt.datetime, task_arn: str) -> WorkerDisruption:
+        # Only a core that verifies disruptions takes the worker identity.
+        worker = {"worker_id": task_arn} if ecs_executor._core_binds_execution_recovery() else {}
+        return WorkerDisruption(key, queued_dttm, **worker)
+
     @pytest.mark.skipif(
         not hasattr(BaseExecutor, "get_task_failure_info"), reason="Requires the task failure cause contract"
     )
@@ -2653,13 +2659,11 @@ class TestFailureCause:
         assert state == TaskInstanceState.FAILED
         if (
             hasattr(BaseExecutor, "fail_for_worker_disruption")
-            and native_key
+            and isinstance(key, TaskInstanceUuid)
             and started
             and stop_code == "SpotInterruption"
         ):
-            assert marker == WorkerDisruption(
-                key, self.queued_dttm, ARN1 if ecs_executor._core_binds_execution_recovery() else None
-            )
+            assert marker == self._disruption(key, self.queued_dttm, ARN1)
         else:
             assert marker is None
         info = mock_executor.get_task_failure_info(key)
@@ -2762,9 +2766,7 @@ class TestFailureCause:
         mock_executor.sync_running_workloads()
         assert mock_executor.get_event_buffer()[key] == (
             TaskInstanceState.FAILED,
-            WorkerDisruption(
-                key, self.queued_dttm, ARN2 if ecs_executor._core_binds_execution_recovery() else None
-            ),
+            self._disruption(key, self.queued_dttm, ARN2),
         )
 
     @pytest.mark.skipif(
@@ -2796,15 +2798,12 @@ class TestFailureCause:
             mock_executor.sync_running_workloads()
             assert mock_executor.get_event_buffer()[key] == (
                 TaskInstanceState.FAILED,
-                WorkerDisruption(
-                    key,
-                    workload.ti.queued_dttm,
-                    second_arn if ecs_executor._core_binds_execution_recovery() else None,
-                ),
+                self._disruption(key, workload.ti.queued_dttm, second_arn),
             )
 
     @pytest.mark.skipif(
-        not hasattr(TaskInstanceUuid, "for_execution"), reason="Requires replacement execution identities"
+        not hasattr(BaseExecutor, "get_task_key") or not hasattr(TaskInstanceUuid, "for_execution"),
+        reason="Requires replacement execution identities",
     )
     def test_replacement_execution_key_is_preserved_through_dispatch_and_report(
         self, mock_executor, task_identity_workloads
@@ -2828,9 +2827,7 @@ class TestFailureCause:
 
         assert mock_executor.get_event_buffer()[key] == (
             TaskInstanceState.FAILED,
-            WorkerDisruption(
-                key, self.queued_dttm, ARN1 if ecs_executor._core_binds_execution_recovery() else None
-            ),
+            self._disruption(key, self.queued_dttm, ARN1),
         )
 
     def test_execution_recovery_capability_requires_core_verification_contract(self, monkeypatch):
