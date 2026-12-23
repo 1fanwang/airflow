@@ -679,7 +679,7 @@ class AwsEcsExecutor(BaseExecutor):
                 attempt_number,
                 queued_dttm=ecs_task.queued_dttm if unambiguous_launch else None,
             )
-            if isinstance(task_key, TaskInstanceUuid):
+            if _SUPPORTS_FAILURE_CAUSE and isinstance(task_key, TaskInstanceUuid):
                 # A new dispatch of this key retires any evidence from an earlier physical task.
                 self._confirmed_disruptions.pop(task_key, None)
             self.running_state(task_key, task.task_arn)

@@ -2915,10 +2915,15 @@ class TestFailureCause:
             failed.append((key, info))
 
         monkeypatch.setattr(ecs_executor, "_SUPPORTS_FAILURE_CAUSE", False)
+        # Such a core never imports the failure cause names into the executor module.
+        monkeypatch.delattr(ecs_executor, "TaskInstanceUuid", raising=False)
+        monkeypatch.delattr(ecs_executor, "TaskFailureKind", raising=False)
         monkeypatch.setattr(AwsEcsExecutor, "fail", fail_before_cause_contract)
         key = TaskInstanceKey("dag", "task", "run", 1)
+        mock_executor.execute_async(key=key, command=_generate_mock_cmd())
+        self._launch_on_ecs(mock_executor, ARN1)
+        assert mock_executor.get_event_buffer() == {key: (TaskInstanceState.RUNNING, ARN1)}
         mock_executor.max_run_task_attempts = "1"
-        mock_executor.active_workers.add_task(mock_task(ARN1), key, "default", _generate_mock_cmd(), {}, 1)
         mock_executor.ecs.describe_tasks.return_value = {
             "tasks": [self._stopped_task(stop_code=stop_code, started=True)],
             "failures": [],
