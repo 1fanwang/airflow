@@ -466,6 +466,10 @@ class AwsEcsExecutor(BaseExecutor):
         how many times it has been retried.
         """
         task_key = self.active_workers.arn_to_key[task_arn]
+        if self._has_newer_dispatch(task_key):
+            self.log.info("Ignoring the stop of %s: a newer dispatch of %s replaced it", task_arn, task_key)
+            self.active_workers.pop_by_key(task_key)
+            return
         task_info = self.active_workers.info_by_key(task_key)
         task_cmd = task_info.cmd
         queue = task_info.queue
@@ -500,6 +504,36 @@ class AwsEcsExecutor(BaseExecutor):
             )
             self._report_failed_workload(task_key, stopped_task, queued_dttm)
         self.active_workers.pop_by_key(task_key)
+
+    def _has_newer_dispatch(self, key: WorkloadKey) -> bool:
+        # While an ECS task of the key is tracked, any other live submission of the key is a newer dispatch.
+        return any(queued.key == key for queued in self.pending_workloads) or any(
+            submission.key == key and not submission.superseded
+            for submission in self._run_task_futures.values()
+        )
+
+    def _supersede_earlier_submissions(self, key: WorkloadKey) -> None:
+        if any(queued.key == key for queued in self.pending_workloads):
+            self.pending_workloads = deque(queued for queued in self.pending_workloads if queued.key != key)
+        for submission in self._run_task_futures.values():
+            if submission.key == key:
+                submission.superseded = True
+
+    def _stop_superseded_launch(self, ecs_task: EcsQueuedTask, get_response: Callable[[], dict]) -> None:
+        # A newer dispatch of the key replaced this submission while its RunTask call was in flight.
+        try:
+            launched = get_response()["tasks"]
+        except Exception:
+            self.log.info(
+                "Dropped the RunTask call of a superseded submission of %s", ecs_task.key, exc_info=True
+            )
+            return
+        for task in launched:
+            self.ecs.stop_task(
+                cluster=self.cluster,
+                task=task.task_arn,
+                reason="Superseded by a newer dispatch of the same Airflow workload",
+            )
 
     def _report_failed_workload(
         self, key: WorkloadKey, task: EcsExecutorTask | None, queued_dttm: datetime | None
@@ -589,6 +623,9 @@ class AwsEcsExecutor(BaseExecutor):
 
     def _handle_run_task_response(self, ecs_task: EcsQueuedTask, get_response: Callable[[], dict]) -> None:
         """Get the RunTask response for ``ecs_task``, then track the ECS task, or retry or fail the workload."""
+        if ecs_task.superseded:
+            self._stop_superseded_launch(ecs_task, get_response)
+            return
         task_key = ecs_task.key
         cmd = ecs_task.command
         queue = ecs_task.queue
@@ -751,6 +788,8 @@ class AwsEcsExecutor(BaseExecutor):
                 raise ValueError(f"EcsExecutor doesn't know how to handle workload of type: {type(workload)}")
             command = self._serialize_workload_to_command(workload)
 
+        # A new dispatch replaces the submissions of the key that have not launched an ECS task yet.
+        self._supersede_earlier_submissions(key)
         self.pending_workloads.append(
             EcsQueuedTask(
                 key, command, queue, executor_config or {}, 1, timezone.utcnow(), queued_dttm=queued_dttm

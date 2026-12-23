@@ -77,6 +77,7 @@ class EcsQueuedTask:
     next_attempt_time: datetime.datetime
     throttled_attempts: int = 0
     queued_dttm: datetime.datetime | None = None
+    superseded: bool = False
 
 
 @dataclass
