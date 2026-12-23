@@ -413,6 +413,8 @@ class AwsEcsExecutor(BaseExecutor):
 
         # Mark finished tasks as either a success/failure.
         if task_state == State.FAILED or task_state == State.REMOVED:
+            if self._is_spot_stop_in_progress(task):
+                return
             self.__log_container_failures(task_arn=task.task_arn)
             self.__handle_failed_workload(task.task_arn, task.stopped_reason, task)
         elif task_state == State.SUCCESS:
@@ -504,6 +506,15 @@ class AwsEcsExecutor(BaseExecutor):
             )
             self._report_failed_workload(task_key, stopped_task, queued_dttm)
         self.active_workers.pop_by_key(task_key)
+
+    def _is_spot_stop_in_progress(self, task: EcsExecutorTask) -> bool:
+        # A started worker's Spot loss is reported as a disruption only from the task's STOPPED description.
+        return (
+            hasattr(self, "fail_for_worker_disruption")
+            and task.stop_code == EcsFailureReason.SPOT_INTERRUPTION
+            and bool(task.started_at)
+            and task.last_status != "STOPPED"
+        )
 
     def _has_newer_dispatch(self, key: WorkloadKey) -> bool:
         # While an ECS task of the key is tracked, any other live submission of the key is a newer dispatch.

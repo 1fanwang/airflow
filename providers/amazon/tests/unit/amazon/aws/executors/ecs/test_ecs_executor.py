@@ -2915,6 +2915,28 @@ class TestFailureCause:
         assert not ecs_executor._core_binds_execution_recovery()
 
     @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
+    )
+    @pytest.mark.parametrize("last_status", ["DEACTIVATING", "STOPPING", "DEPROVISIONING"])
+    def test_spot_stop_is_judged_from_stopped_description(
+        self, mock_executor, task_identity_workloads, last_status
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        key = TaskInstanceUuid(workload.ti.id)
+        stopped = self._stopped_task("SpotInterruption", started=True)
+        self._fail_on_ecs(mock_executor, workload, {**stopped, "lastStatus": last_status})
+        assert mock_executor.get_event_buffer() == {key: (TaskInstanceState.RUNNING, ARN1)}
+
+        mock_executor.ecs.describe_tasks.return_value = {"tasks": [stopped], "failures": []}
+        mock_executor.sync_running_workloads()
+
+        assert mock_executor.get_event_buffer()[key] == (
+            TaskInstanceState.FAILED,
+            self._disruption(key, self.queued_dttm, ARN1),
+        )
+
+    @pytest.mark.skipif(
         not hasattr(BaseExecutor, "is_verified_worker_disruption"), reason="Requires disruption verification"
     )
     def test_disruption_is_verified_only_against_retained_dispatch(
