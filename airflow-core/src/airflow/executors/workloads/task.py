@@ -52,6 +52,7 @@ class TaskInstanceDTO(TaskInstance):
     external_executor_id: str | None = Field(default=None, exclude=True)
     queued_dttm: datetime | None = Field(default=None, exclude=True)
     executor_config: dict | None = Field(default=None, exclude=True)
+    allow_infra_retries: bool = Field(default=False, exclude=True)
 
     @property
     def key(self) -> TaskInstanceKey:
@@ -107,8 +108,13 @@ class ExecuteTask(BaseDagBundleWorkload):
         bundle_info: BundleInfo | None = None,
         sentry_integration: str = "",
         log_context: TaskLogContext | None = None,
+        allow_infra_retries: bool = False,
     ) -> ExecuteTask:
-        """Create an ExecuteTask workload from a TaskInstance ORM model."""
+        """
+        Create an ExecuteTask workload from a TaskInstance ORM model.
+
+        :param allow_infra_retries: Whether the serialized task opted in to infrastructure retries.
+        """
         from airflow.utils.log.task_log_address import prepare_task_log_contexts, render_task_log_filename
 
         if log_context is None:
@@ -118,6 +124,7 @@ class ExecuteTask(BaseDagBundleWorkload):
                 filename_template=conf.get("logging", "log_filename_template"),
             )[ti.id]
         ser_ti = task_instance_to_runtime(ti, model=TaskInstanceDTO, map_index=log_context.map_index)
+        ser_ti.allow_infra_retries = allow_infra_retries
         if not bundle_info:
             from airflow.models.dag_version import _resolve_version_data
 
