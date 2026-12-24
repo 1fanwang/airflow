@@ -1639,6 +1639,7 @@ class TestStringifiedDAGs:
             "_post_execute_hook": None,
             "_pre_execute_hook": None,
             "_task_display_name": None,
+            "allow_infra_retries": False,
             "allow_nested_operators": True,
             "depends_on_past": False,
             "do_xcom_push": True,
