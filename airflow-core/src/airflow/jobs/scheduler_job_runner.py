@@ -1758,11 +1758,14 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 self.job.id,
                 executor,
             )
+            dag = self.scheduler_dag_bag.get_dag(ti.dag_version_id, session=session)
+            task = dag.task_dict.get(ti.task_id) if dag else None
             workload = workloads.ExecuteTask.make(
                 ti,
                 generator=executor.jwt_generator,
                 sentry_integration=_get_sentry_integration(executor),
                 log_context=log_contexts[ti.id],
+                allow_infra_retries=task is not None and task.allow_infra_retries is True,
             )
             executor.queue_workload(workload, session=session)
             num_enqueued += 1

@@ -452,6 +452,9 @@ class TestExecuteTaskMakeVersionData:
         ti.context_carrier = None
         ti.hostname = None
         ti.external_executor_id = None
+        ti.queued_dttm = None
+        # The ORM model has no such attribute: make() takes it from the serialized task.
+        del ti.allow_infra_retries
 
         ti.dag_model.bundle_name = "test-bundle"
         ti.dag_model.relative_fileloc = "dags/test_dag.py"
