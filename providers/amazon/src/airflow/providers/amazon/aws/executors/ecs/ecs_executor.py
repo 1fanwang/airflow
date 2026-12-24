@@ -487,6 +487,8 @@ class AwsEcsExecutor(BaseExecutor):
                 self.max_run_task_attempts,
                 task_arn,
             )
+            # After a started worker is lost, the next ECS task cannot show that it ran this dispatch.
+            never_started = stopped_task is not None and not stopped_task.started_at
             self.pending_workloads.append(
                 EcsQueuedTask(
                     task_key,
@@ -495,7 +497,7 @@ class AwsEcsExecutor(BaseExecutor):
                     exec_info,
                     failure_count + 1,
                     timezone.utcnow() + calculate_next_attempt_delay(failure_count),
-                    queued_dttm=queued_dttm,
+                    queued_dttm=queued_dttm if never_started else None,
                 )
             )
         else:
