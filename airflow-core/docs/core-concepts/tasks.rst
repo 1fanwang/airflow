@@ -414,7 +414,9 @@ An executor that can confirm infrastructure disrupted **the Airflow worker** rep
 and the ``queued_dttm`` it captured from the dispatched workload
 with :meth:`~airflow.executors.base_executor.BaseExecutor.fail_for_worker_disruption`. Do not use this
 for an operator's remote job or for an unexplained worker exit. A failure category or reason alone,
-a missed heartbeat, a pre-start failure, or a stale report cannot grant another try.
+a missed heartbeat, a pre-start failure, or a stale report cannot grant another try. Recovery needs an
+executor that reports confirmed worker disruptions this way, and none of the executors in Airflow core
+do, so with them a positive cap grants nothing.
 
 The scheduler records the interrupted UUID, increases ``max_tries`` by one and allocates a new,
 numbered try in one transaction. Retry delay, backoff, callbacks and emails follow the ordinary
