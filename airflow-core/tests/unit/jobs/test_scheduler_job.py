@@ -4879,25 +4879,35 @@ class TestSchedulerJob:
         assert mock_queue_workload.called
         session.rollback()
 
-    def test_enqueue_task_instances_carries_infra_retry_opt_in_to_executor_only(self, dag_maker, session):
+    @pytest.mark.parametrize(
+        ("max_infra_retries", "expected"),
+        [("1", {"opted_in": True, "default": False}), ("0", {"opted_in": False, "default": False})],
+    )
+    def test_enqueue_task_instances_carries_infra_retry_opt_in_to_executor_only(
+        self, dag_maker, session, max_infra_retries, expected
+    ):
         with dag_maker(dag_id="infra_retry_opt_in_workload", session=session):
             EmptyOperator(task_id="opted_in", allow_infra_retries=True)
             EmptyOperator(task_id="default")
         self.job_runner = SchedulerJobRunner(job=Job(), executors=[self.null_exec])
         tis = dag_maker.create_dagrun().task_instances
+        dag_bag = self.job_runner.scheduler_dag_bag
 
-        with patch.object(BaseExecutor, "queue_workload", autospec=True) as mock_queue_workload:
+        with (
+            conf_vars({("core", "max_infra_retries"): max_infra_retries}),
+            patch.object(dag_bag, "get_dag", autospec=True, side_effect=dag_bag.get_dag) as get_dag,
+            patch.object(BaseExecutor, "queue_workload", autospec=True) as mock_queue_workload,
+        ):
             self.job_runner._enqueue_task_instances_with_queued_state(
                 tis, executor=self.job_runner.executor, session=session
             )
 
         queued = {call.args[1].ti.task_id: call.args[1] for call in mock_queue_workload.call_args_list}
-        assert {task_id: workload.ti.allow_infra_retries for task_id, workload in queued.items()} == {
-            "opted_in": True,
-            "default": False,
-        }
+        assert {task_id: workload.ti.allow_infra_retries for task_id, workload in queued.items()} == expected
         for workload in queued.values():
             assert "allow_infra_retries" not in workload.model_dump(mode="json")["ti"]
+        # Without a cap no retry can be granted, so the scheduler skips the serialized Dag.
+        assert get_dag.called is (max_infra_retries != "0")
 
     def test_select_task_instances_to_queue_sets_external_executor_id(self, dag_maker, session):
         """external_executor_id is written to the DB in the same UPDATE that sets state=QUEUED."""

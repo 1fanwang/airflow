@@ -113,7 +113,8 @@ class ExecuteTask(BaseDagBundleWorkload):
         """
         Create an ExecuteTask workload from a TaskInstance ORM model.
 
-        :param allow_infra_retries: Whether the serialized task opted in to infrastructure retries.
+        :param allow_infra_retries: Whether the scheduler can grant the task an infrastructure retry: the
+            serialized task opted in and ``[core] max_infra_retries`` is above zero.
         """
         from airflow.utils.log.task_log_address import prepare_task_log_contexts, render_task_log_filename
 
