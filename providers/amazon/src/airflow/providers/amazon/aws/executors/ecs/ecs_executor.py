@@ -166,7 +166,7 @@ class AwsEcsExecutor(BaseExecutor):
         self.active_workers: EcsTaskCollection = EcsTaskCollection()
         self.pending_workloads: deque = deque()
         # Dispatch evidence from a confirmed stop, kept until its event is consumed: key -> (queued_dttm, ARN).
-        self._confirmed_disruptions: dict[TaskInstanceUuid, tuple[datetime, str]] = {}
+        self._confirmed_disruptions: dict[WorkloadKey, tuple[datetime, str]] = {}
 
         # Check if self has the ExecutorConf set on the self.conf attribute, and if not, set it to the global
         # configuration object. This allows the changes to be backwards compatible with older versions of
@@ -595,7 +595,7 @@ class AwsEcsExecutor(BaseExecutor):
         if retained is None:
             return False
         queued_dttm, task_arn = retained
-        return info.queued_dttm == queued_dttm and info.worker_id in (None, task_arn)
+        return info.queued_dttm == queued_dttm and info.worker_id == task_arn
 
     def attempt_workload_runs(self):
         """
@@ -738,9 +738,6 @@ class AwsEcsExecutor(BaseExecutor):
                 attempt_number,
                 queued_dttm=ecs_task.queued_dttm if unambiguous_launch else None,
             )
-            if _SUPPORTS_FAILURE_CAUSE and isinstance(task_key, TaskInstanceUuid):
-                # A new dispatch of this key retires any evidence from an earlier physical task.
-                self._confirmed_disruptions.pop(task_key, None)
             self.running_state(task_key, task.task_arn)
 
     def _run_task(
@@ -803,8 +800,10 @@ class AwsEcsExecutor(BaseExecutor):
                 raise ValueError(f"EcsExecutor doesn't know how to handle workload of type: {type(workload)}")
             command = self._serialize_workload_to_command(workload)
 
-        # A new dispatch replaces the submissions of the key that have not launched an ECS task yet.
+        # A new dispatch replaces the submissions of the key that have not launched an ECS task yet,
+        # and the disruption evidence of its earlier dispatch.
         self._supersede_earlier_submissions(key)
+        self._confirmed_disruptions.pop(key, None)
         self.pending_workloads.append(
             EcsQueuedTask(
                 key, command, queue, executor_config or {}, 1, timezone.utcnow(), queued_dttm=queued_dttm

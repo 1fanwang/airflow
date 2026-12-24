@@ -2987,7 +2987,9 @@ class TestFailureCause:
         monkeypatch.setattr(BaseExecutor, "supports_task_execution_recovery", False, raising=False)
 
     @staticmethod
-    def _verifying_report(key: TaskInstanceUuid, queued_dttm: dt.datetime, worker_id: str) -> SimpleNamespace:
+    def _verifying_report(
+        key: TaskInstanceUuid, queued_dttm: dt.datetime, worker_id: str | None
+    ) -> SimpleNamespace:
         # The disruption a verifying core passes to is_verified_worker_disruption.
         return SimpleNamespace(attempt=key, queued_dttm=queued_dttm, worker_id=worker_id)
 
@@ -3073,13 +3075,15 @@ class TestFailureCause:
             self._verifying_report(key, self.queued_dttm, ARN2)
         )
         assert not mock_executor.is_verified_worker_disruption(
+            self._verifying_report(key, self.queued_dttm, None)
+        )
+        assert not mock_executor.is_verified_worker_disruption(
             self._verifying_report(TaskInstanceUuid(uuid4()), self.queued_dttm, ARN1)
         )
 
         workload.ti.queued_dttm = self.queued_dttm + dt.timedelta(minutes=1)
         mock_executor.queue_workload(workload, session=None)
         mock_executor._process_workloads([workload])
-        self._launch_on_ecs(mock_executor, ARN2)
         assert not mock_executor.is_verified_worker_disruption(reported)
 
     @pytest.mark.skipif(
