@@ -23,20 +23,23 @@ Each Airflow task gets delegated out to an Amazon ECS Task.
 
 from __future__ import annotations
 
+import inspect
 import time
 import warnings
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
+from enum import StrEnum
 from functools import partial
 from typing import TYPE_CHECKING, TypeAlias
 
 from botocore.config import Config
-from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
 
 from airflow.exceptions import AirflowProviderDeprecationWarning
 from airflow.executors.base_executor import BaseExecutor
+from airflow.models.taskinstancekey import TaskInstanceKey
 from airflow.providers.amazon.aws.executors.ecs.boto_schema import BotoDescribeTasksSchema, BotoRunTaskSchema
 from airflow.providers.amazon.aws.executors.ecs.utils import (
     CONFIG_DEFAULTS,
@@ -64,13 +67,33 @@ from airflow.utils.state import State
 if AIRFLOW_V_3_4_PLUS:
     from airflow.executors.workloads.base import WorkloadType
 
+_SUPPORTS_FAILURE_CAUSE: bool = hasattr(BaseExecutor, "get_task_failure_info")
+if _SUPPORTS_FAILURE_CAUSE:
+    from airflow.executors.base_executor import TaskFailureKind
+    from airflow.executors.workloads.types import TaskInstanceUuid
+
+
+def _core_binds_execution_recovery() -> bool:
+    """Return whether the core can verify a disruption against this executor's own dispatch evidence."""
+    helper = getattr(BaseExecutor, "fail_for_worker_disruption", None)
+    return (
+        helper is not None
+        and hasattr(BaseExecutor, "is_verified_worker_disruption")
+        and hasattr(BaseExecutor, "supports_task_execution_recovery")
+        and "worker_id" in inspect.signature(helper).parameters
+    )
+
+
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from sqlalchemy.orm import Session
 
     from airflow.executors import workloads
-    from airflow.models.taskinstance import TaskInstance, TaskInstanceKey
+    from airflow.models.taskinstance import TaskInstance
     from airflow.providers.amazon.aws.executors.ecs.utils import (
         CommandType,
+        EcsExecutorTask,
         ExecutorConfigType,
     )
 
@@ -90,6 +113,14 @@ THROTTLING_EXCEPTIONS = ["ThrottlingException"]
 # Retries on top of botocore's own. Past this number, a throttled RunTask call uses one of the workload's
 # ``max_run_task_attempts``, so a workload cannot stay pending for as long as the throttling lasts.
 MAX_THROTTLED_RUN_TASK_RETRIES = 5
+
+
+class EcsFailureReason(StrEnum):
+    """Stable failure reasons exposed by the ECS executor."""
+
+    # https://docs.aws.amazon.com/AmazonECS/latest/developerguide/spot-interruption-errors.html
+    # https://github.com/boto/botocore/blob/ece3056055b8891b9a3a57fee4017f37cca19907/botocore/data/ecs/2014-11-13/service-2.json#L12251-L12262
+    SPOT_INTERRUPTION = "SpotInterruption"
 
 
 class AwsEcsExecutor(BaseExecutor):
@@ -116,6 +147,9 @@ class AwsEcsExecutor(BaseExecutor):
 
     supports_multi_team: bool = True
     supports_task_instance_uuid = hasattr(BaseExecutor, "get_task_key")
+    # Submission keeps the key, queue timestamp and RunTask ARN together, adoption never carries a timestamp,
+    # and only a confirmed terminal stop of that exact ARN is attested by is_verified_worker_disruption.
+    supports_task_execution_recovery = supports_task_instance_uuid and _core_binds_execution_recovery()
 
     if AIRFLOW_V_3_4_PLUS:
         supported_workload_types: frozenset[WorkloadType] = frozenset(
@@ -131,6 +165,8 @@ class AwsEcsExecutor(BaseExecutor):
         super().__init__(*args, **kwargs)
         self.active_workers: EcsTaskCollection = EcsTaskCollection()
         self.pending_workloads: deque = deque()
+        # Dispatch evidence from a confirmed stop, kept until its event is consumed: key -> (queued_dttm, ARN).
+        self._confirmed_disruptions: dict[WorkloadKey, tuple[datetime, str]] = {}
 
         # Check if self has the ExecutorConf set on the self.conf attribute, and if not, set it to the global
         # configuration object. This allows the changes to be backwards compatible with older versions of
@@ -317,6 +353,7 @@ class AwsEcsExecutor(BaseExecutor):
             self.attempts_since_last_successful_connection = 0
 
     def sync(self):
+        self._retire_consumed_disruptions()
         if not self.IS_BOTO_CONNECTION_HEALTHY:
             exponential_backoff_retry(
                 self.last_connection_reload,
@@ -354,11 +391,19 @@ class AwsEcsExecutor(BaseExecutor):
 
         if describe_tasks_response["failures"]:
             for failure in describe_tasks_response["failures"]:
-                self.__handle_failed_workload(failure["arn"], failure["reason"])
+                if self._is_active_arn(failure.get("arn")):
+                    self.__handle_failed_workload(failure["arn"], failure["reason"])
 
         updated_tasks = describe_tasks_response["tasks"]
         for task in updated_tasks:
-            self.__update_running_workload(task)
+            if self._is_active_arn(task.task_arn):
+                self.__update_running_workload(task)
+
+    def _is_active_arn(self, arn: str | None) -> bool:
+        if arn and arn in self.active_workers.arn_to_key:
+            return True
+        self.log.warning("Ignoring ECS status with no matching active task ARN: %s", arn)
+        return False
 
     def __update_running_workload(self, task):
         self.active_workers.update_task(task)
@@ -368,9 +413,13 @@ class AwsEcsExecutor(BaseExecutor):
 
         # Mark finished tasks as either a success/failure.
         if task_state == State.FAILED or task_state == State.REMOVED:
+            if self._is_spot_stop_in_progress(task):
+                return
             self.__log_container_failures(task_arn=task.task_arn)
-            self.__handle_failed_workload(task.task_arn, task.stopped_reason)
+            self.__handle_failed_workload(task.task_arn, task.stopped_reason, task)
         elif task_state == State.SUCCESS:
+            if self._retire_if_superseded(task.task_arn, task_key):
+                return
             self.log.debug(
                 "Airflow workload %s marked as %s after running on ECS Task (arn) %s",
                 task_key,
@@ -409,7 +458,9 @@ class AwsEcsExecutor(BaseExecutor):
                 "The ECS task failed due to the following containers failing:\n%s", "\n".join(reasons)
             )
 
-    def __handle_failed_workload(self, task_arn: str, reason: str):
+    def __handle_failed_workload(
+        self, task_arn: str, reason: str | None, stopped_task: EcsExecutorTask | None = None
+    ) -> None:
         """
         If an API failure occurs, the workload is rescheduled.
 
@@ -419,12 +470,28 @@ class AwsEcsExecutor(BaseExecutor):
         how many times it has been retried.
         """
         task_key = self.active_workers.arn_to_key[task_arn]
+        if self._retire_if_superseded(task_arn, task_key):
+            return
         task_info = self.active_workers.info_by_key(task_key)
         task_cmd = task_info.cmd
         queue = task_info.queue
         exec_info = task_info.config
         failure_count = self.active_workers.failure_count_by_key(task_key)
-        if int(failure_count) < int(self.max_run_task_attempts):
+        queued_dttm = self.active_workers.queued_dttm_by_arn.get(task_arn)
+        if (
+            queued_dttm is not None
+            and task_arn in self.active_workers.opted_in_arns
+            and self._is_worker_disruption(task_key, stopped_task)
+        ):
+            # The API server rejects a relaunched worker once the interrupted one has marked the task
+            # instance running, so a task that opted in to a replacement try reports the disruption now.
+            self.log.warning(
+                "Airflow workload %s lost its started worker %s to a Spot interruption. Not relaunching.",
+                task_key,
+                task_arn,
+            )
+            self._report_failed_workload(task_key, stopped_task, queued_dttm)
+        elif int(failure_count) < int(self.max_run_task_attempts):
             self.log.warning(
                 "Airflow workload %s failed due to %s. Failure %s out of %s occurred on %s. Rescheduling.",
                 task_key,
@@ -433,6 +500,8 @@ class AwsEcsExecutor(BaseExecutor):
                 self.max_run_task_attempts,
                 task_arn,
             )
+            # A launched ECS task never hands its dispatch to a reattempt: only one ECS task may show
+            # that it ran the dispatch, so the reattempt cannot report a worker disruption.
             self.pending_workloads.append(
                 EcsQueuedTask(
                     task_key,
@@ -449,8 +518,122 @@ class AwsEcsExecutor(BaseExecutor):
                 task_key,
                 failure_count,
             )
-            self.fail(task_key)
+            self._report_failed_workload(task_key, stopped_task, queued_dttm)
         self.active_workers.pop_by_key(task_key)
+
+    def _is_spot_stop_in_progress(self, task: EcsExecutorTask) -> bool:
+        # A started worker's Spot loss is reported as a disruption only from the task's STOPPED description.
+        return (
+            hasattr(self, "fail_for_worker_disruption")
+            and task.stop_code == EcsFailureReason.SPOT_INTERRUPTION
+            and bool(task.started_at)
+            and task.last_status != "STOPPED"
+        )
+
+    def _retire_if_superseded(self, task_arn: str, task_key: WorkloadKey) -> bool:
+        """Stop tracking the ECS task of an earlier dispatch, whose exit must not change the key's state."""
+        if task_arn not in self.active_workers.superseded_arns:
+            return False
+        self.log.info("Ignoring the exit of %s: a newer dispatch of %s replaced it", task_arn, task_key)
+        self.active_workers.pop_by_key(task_key)
+        return True
+
+    def _supersede_earlier_dispatch(self, key: WorkloadKey) -> None:
+        self.active_workers.mark_superseded(key)
+        # Only a key this executor still runs can have earlier submissions, so a new key needs no scan.
+        if key not in self.running:
+            return
+        if any(queued.key == key for queued in self.pending_workloads):
+            self.pending_workloads = deque(queued for queued in self.pending_workloads if queued.key != key)
+        for submission in self._run_task_futures.values():
+            if submission.key == key:
+                submission.superseded = True
+
+    def _stop_superseded_launch(self, ecs_task: EcsQueuedTask, get_response: Callable[[], dict]) -> None:
+        # A newer dispatch of the key replaced this submission while its RunTask call was in flight.
+        try:
+            launched = [task.task_arn for task in get_response()["tasks"]]
+        except Exception:
+            self.log.info(
+                "Dropped the RunTask call of a superseded submission of %s", ecs_task.key, exc_info=True
+            )
+            return
+        if "clientToken" in self.run_task_kwargs or "clientToken" in ecs_task.executor_config:
+            # An idempotency token can return the ECS task of the current dispatch, which must keep running.
+            self.log.warning(
+                "Left %s running: its clientToken may share it with the current dispatch of %s",
+                launched,
+                ecs_task.key,
+            )
+            return
+        for arn in launched:
+            try:
+                self.ecs.stop_task(
+                    cluster=self.cluster,
+                    task=arn,
+                    reason="Superseded by a newer dispatch of the same Airflow workload",
+                )
+            except (BotoCoreError, ClientError):
+                self.log.exception(
+                    "Failed to stop %s, launched for a superseded submission of %s", arn, ecs_task.key
+                )
+
+    def _report_failed_workload(
+        self, key: WorkloadKey, task: EcsExecutorTask | None, queued_dttm: datetime | None
+    ) -> None:
+        if not _SUPPORTS_FAILURE_CAUSE or not isinstance(key, (TaskInstanceUuid, TaskInstanceKey)):
+            self.fail(key)
+            return
+
+        stop_code = task.stop_code if task else None
+        failure_kind: TaskFailureKind | None = None
+        if task and stop_code == EcsFailureReason.SPOT_INTERRUPTION:
+            stop_code = EcsFailureReason.SPOT_INTERRUPTION
+            failure_kind = TaskFailureKind.INFRA
+            report_disruption = getattr(self, "fail_for_worker_disruption", None)
+            if (
+                report_disruption is not None
+                and queued_dttm is not None
+                and self._is_worker_disruption(key, task)
+            ):
+                self._confirmed_disruptions[key] = (queued_dttm, task.task_arn)
+                report_disruption(
+                    key=key, queued_dttm=queued_dttm, reason=stop_code, **self._worker_id_kwargs(task)
+                )
+                return
+        self.fail(key=key, failure_kind=failure_kind, reason=stop_code)
+
+    def _is_worker_disruption(self, key: WorkloadKey, task: EcsExecutorTask | None) -> bool:
+        """Return whether ECS confirms that a Spot interruption stopped the started worker of ``key``."""
+        return (
+            _SUPPORTS_FAILURE_CAUSE
+            and hasattr(self, "fail_for_worker_disruption")
+            and isinstance(key, TaskInstanceUuid)
+            and task is not None
+            and task.stop_code == EcsFailureReason.SPOT_INTERRUPTION
+            and task.last_status == "STOPPED"
+            and bool(task.started_at)
+            and any(c["name"] == self.container_name and c.get("exit_code", 0) != 0 for c in task.containers)
+        )
+
+    @staticmethod
+    def _worker_id_kwargs(task: EcsExecutorTask) -> dict[str, str]:
+        # Older cores without worker_id in the helper must keep working.
+        return {"worker_id": task.task_arn} if _core_binds_execution_recovery() else {}
+
+    def _retire_consumed_disruptions(self) -> None:
+        # The scheduler drains events after each heartbeat and returns only those it could not process,
+        # so evidence whose event has left the buffer is never checked again.
+        for key in self._confirmed_disruptions.keys() - self.event_buffer.keys():
+            del self._confirmed_disruptions[key]
+
+    def is_verified_worker_disruption(self, info) -> bool:
+        """Accept a disruption only if it matches the retained dispatch and ARN of a confirmed stop."""
+        retained = self._confirmed_disruptions.get(info.attempt)
+        if retained is None:
+            return False
+        queued_dttm, task_arn = retained
+        return info.queued_dttm == queued_dttm and info.worker_id == task_arn
 
     def attempt_workload_runs(self):
         """
@@ -491,6 +674,9 @@ class AwsEcsExecutor(BaseExecutor):
 
     def _handle_run_task_response(self, ecs_task: EcsQueuedTask, get_response: Callable[[], dict]) -> None:
         """Get the RunTask response for ``ecs_task``, then track the ECS task, or retry or fail the workload."""
+        if ecs_task.superseded:
+            self._stop_superseded_launch(ecs_task, get_response)
+            return
         task_key = ecs_task.key
         cmd = ecs_task.command
         queue = ecs_task.queue
@@ -525,12 +711,18 @@ class AwsEcsExecutor(BaseExecutor):
                 self.pending_workloads.append(ecs_task)
                 return
             failure_reasons.append(str(e))
+            http_status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+            if error_code == "ServerException" or http_status >= 500:
+                # ECS can return a server error after it started a worker for this submission.
+                ecs_task.queued_dttm = None
         except Exception as e:
             # Failed to even get a response back from the Boto3 API or something else went
             # wrong.  For any possible failure we want to add the exception reasons to the
             # failure list so that it is logged to the user and most importantly the task is
             # added back to the pending list to be retried later.
             failure_reasons.append(str(e))
+            # Without a response, ECS may still have started a worker for this submission.
+            ecs_task.queued_dttm = None
         else:
             # We got a response back, check if there were failures. If so, add them to the
             # failures list so that it is logged to the user and most importantly the task
@@ -573,7 +765,22 @@ class AwsEcsExecutor(BaseExecutor):
             )
         else:
             task = run_task_response["tasks"][0]
-            self.active_workers.add_task(task, task_key, queue, cmd, exec_config, attempt_number)
+            # A caller-supplied idempotency token can return an ARN from an earlier dispatch.
+            unambiguous_launch = (
+                len(run_task_response["tasks"]) == 1
+                and "clientToken" not in self.run_task_kwargs
+                and "clientToken" not in exec_config
+            )
+            self.active_workers.add_task(
+                task,
+                task_key,
+                queue,
+                cmd,
+                exec_config,
+                attempt_number,
+                queued_dttm=ecs_task.queued_dttm if unambiguous_launch else None,
+                allow_infra_retries=ecs_task.allow_infra_retries,
+            )
             self.running_state(task_key, task.task_arn)
 
     def _run_task(
@@ -624,20 +831,35 @@ class AwsEcsExecutor(BaseExecutor):
         """Save the workload to be executed in the next sync by inserting the commands into a queue."""
         if executor_config and ("name" in executor_config or "command" in executor_config):
             raise ValueError('Executor Config should never override "name" or "command"')
+        queued_dttm = None
+        allow_infra_retries = False
         if len(command) == 1:
             from airflow.executors import workloads
 
-            if isinstance(command[0], workloads.ExecuteTask) or (
-                AIRFLOW_V_3_3_PLUS and isinstance(command[0], workloads.ExecuteCallback)
-            ):
-                command = self._serialize_workload_to_command(command[0])
-            else:
-                raise ValueError(
-                    f"EcsExecutor doesn't know how to handle workload of type: {type(command[0])}"
-                )
+            workload = command[0]
+            if isinstance(workload, workloads.ExecuteTask):
+                if _SUPPORTS_FAILURE_CAUSE and isinstance(key, TaskInstanceUuid) and key.id == workload.ti.id:
+                    queued_dttm = getattr(workload.ti, "queued_dttm", None)
+                    allow_infra_retries = getattr(workload.ti, "allow_infra_retries", False) is True
+            elif not (AIRFLOW_V_3_3_PLUS and isinstance(workload, workloads.ExecuteCallback)):
+                raise ValueError(f"EcsExecutor doesn't know how to handle workload of type: {type(workload)}")
+            command = self._serialize_workload_to_command(workload)
 
+        # A new dispatch replaces the earlier dispatch's ECS task, its submissions that have not
+        # launched one yet, and its disruption evidence.
+        self._supersede_earlier_dispatch(key)
+        self._confirmed_disruptions.pop(key, None)
         self.pending_workloads.append(
-            EcsQueuedTask(key, command, queue, executor_config or {}, 1, timezone.utcnow())
+            EcsQueuedTask(
+                key,
+                command,
+                queue,
+                executor_config or {},
+                1,
+                timezone.utcnow(),
+                queued_dttm=queued_dttm,
+                allow_infra_retries=allow_infra_retries,
+            )
         )
 
     def end(self, heartbeat_interval=10):

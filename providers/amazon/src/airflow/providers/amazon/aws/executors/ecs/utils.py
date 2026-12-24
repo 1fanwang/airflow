@@ -76,6 +76,9 @@ class EcsQueuedTask:
     attempt_number: int
     next_attempt_time: datetime.datetime
     throttled_attempts: int = 0
+    queued_dttm: datetime.datetime | None = None
+    allow_infra_retries: bool = False
+    superseded: bool = False
 
 
 @dataclass
@@ -128,13 +131,15 @@ class EcsExecutorTask:
         started_at: Any | None = None,
         stopped_reason: str | None = None,
         external_executor_id: str | None = None,
-    ):
+        stop_code: str | None = None,
+    ) -> None:
         self.task_arn = task_arn
         self.last_status = last_status
         self.desired_status = desired_status
         self.containers = containers
         self.started_at = started_at
         self.stopped_reason = stopped_reason
+        self.stop_code = stop_code
         self.external_executor_id = external_executor_id
 
     def get_task_state(self) -> str:
@@ -176,6 +181,10 @@ class EcsTaskCollection:
         self.tasks: dict[str, EcsExecutorTask] = {}
         self.key_to_failure_counts: dict[WorkloadKey, int] = defaultdict(int)
         self.key_to_task_info: dict[WorkloadKey, EcsTaskInfo] = {}
+        self.queued_dttm_by_arn: dict[str, datetime.datetime] = {}
+        # ARNs whose dispatch, bound by its queue timestamp, opted in to infrastructure retries.
+        self.opted_in_arns: set[str] = set()
+        self.superseded_arns: set[str] = set()
 
     def add_task(
         self,
@@ -185,14 +194,27 @@ class EcsTaskCollection:
         airflow_cmd: CommandType,
         exec_config: ExecutorConfigType,
         attempt_number: int,
+        *,
+        queued_dttm: datetime.datetime | None = None,
+        allow_infra_retries: bool = False,
     ):
         """Add a task to the collection."""
         arn = task.task_arn
+        if arn in self.arn_to_key:
+            # Two submissions claiming the same physical task cannot attest to its dispatch.
+            self.pop_by_key(self.arn_to_key[arn])
+            queued_dttm = None
+        if airflow_task_key in self.key_to_arn:
+            self.pop_by_key(airflow_task_key)
         self.tasks[arn] = task
         self.key_to_arn[airflow_task_key] = arn
         self.arn_to_key[arn] = airflow_task_key
         self.key_to_task_info[airflow_task_key] = EcsTaskInfo(airflow_cmd, queue, exec_config)
         self.key_to_failure_counts[airflow_task_key] = attempt_number
+        if queued_dttm is not None:
+            self.queued_dttm_by_arn[arn] = queued_dttm
+            if allow_infra_retries:
+                self.opted_in_arns.add(arn)
 
     def update_task(self, task: EcsExecutorTask):
         """Update the state of the given task based on task ARN."""
@@ -215,9 +237,17 @@ class EcsTaskCollection:
         del self.key_to_task_info[task_key]
         del self.arn_to_key[arn]
         del self.tasks[arn]
+        self.queued_dttm_by_arn.pop(arn, None)
+        self.opted_in_arns.discard(arn)
+        self.superseded_arns.discard(arn)
         if task_key in self.key_to_failure_counts:
             del self.key_to_failure_counts[task_key]
         return task
+
+    def mark_superseded(self, task_key: WorkloadKey) -> None:
+        """Mark the ECS task of ``task_key`` as belonging to a dispatch that a newer one replaced."""
+        if task_key in self.key_to_arn:
+            self.superseded_arns.add(self.key_to_arn[task_key])
 
     def get_all_arns(self) -> list[str]:
         """Get all AWS ARNs in collection."""

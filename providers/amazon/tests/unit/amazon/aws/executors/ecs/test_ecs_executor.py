@@ -26,7 +26,10 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, wait
+from enum import StrEnum
 from functools import partial
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
@@ -34,7 +37,7 @@ from uuid import UUID, uuid4
 import pytest
 import time_machine
 import yaml
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError
 from inflection import camelize
 from semver import VersionInfo
 
@@ -76,6 +79,16 @@ if hasattr(BaseExecutor, "get_task_key"):
 
     if not AIRFLOW_V_3_4_PLUS:
         from airflow.models.taskinstancehistory import TaskInstanceHistory
+
+if hasattr(BaseExecutor, "get_task_failure_info"):
+    from airflow.executors.base_executor import TaskFailureKind
+    from airflow.utils.state import CallbackState
+
+if hasattr(BaseExecutor, "fail_for_worker_disruption"):
+    from airflow.executors.workloads.types import WorkerDisruption
+
+if TYPE_CHECKING:
+    from airflow.executors.workloads import ExecuteCallback, ExecuteTask
 
 airflow_version = VersionInfo(*map(int, airflow_version_str.split(".")[:3]))
 
@@ -438,6 +451,7 @@ class TestAwsEcsExecutor:
         workload.ti = mock.Mock(spec=TaskInstance)
         workload.ti.id = uuid4()
         workload.ti.key = mock_airflow_key()
+        workload.ti.execution_id = None
         tags_exec_config = [{"key": "FOO", "value": "BAR"}]
         workload.ti.executor_config = {"tags": tags_exec_config}
         ser_workload = json.dumps({"test_key": "test_value"})
@@ -1313,6 +1327,7 @@ class TestAwsEcsExecutor:
 
         for idx, task in enumerate(orphaned_tasks):
             task.try_number = 1
+            task.execution_id = None
             task.key = mock.Mock(spec=TaskInstanceKey)
             task.queue = "default"
             task.executor_config = {}
@@ -1664,6 +1679,158 @@ class TestRunTaskThrottling:
         mock_executor.attempt_workload_runs()
 
         stats_mock.timer.assert_called_once_with("ecs_executor.run_task.duration", tags={})
+
+
+class TestSupersededDispatch:
+    """A new dispatch of a key replaces the ECS work of its earlier dispatch."""
+
+    key = TaskInstanceKey("dag", "task", "run", 1, -1)
+
+    @staticmethod
+    def _launched(arn: str) -> dict[str, Any]:
+        return {"taskArn": arn, "lastStatus": "", "desiredStatus": "", "containers": [{"name": "container"}]}
+
+    @staticmethod
+    def _stopped(arn: str, exit_code: int = 1) -> dict[str, Any]:
+        return {
+            "taskArn": arn,
+            "lastStatus": "STOPPED",
+            "desiredStatus": "STOPPED",
+            "startedAt": 1,
+            "containers": [{"name": "container", "lastStatus": "STOPPED", "exitCode": exit_code}],
+        }
+
+    def _dispatch(self, executor: AwsEcsExecutor, submission: str) -> None:
+        # As _process_workloads does for each workload the scheduler sends.
+        executor.execute_async(self.key, ["airflow", submission])
+        executor.running.add(self.key)
+
+    @staticmethod
+    def _release_in_order(
+        executor: AwsEcsExecutor, releases: dict[str, threading.Event], order: list[str]
+    ) -> None:
+        for submission in order:
+            releases[submission].set()
+            in_flight = [
+                future
+                for future, queued in executor._run_task_futures.items()
+                if queued.command[-1] == submission
+            ]
+            wait(in_flight, timeout=10)
+            executor.attempt_workload_runs()
+
+    @mock.patch.object(
+        ecs_executor, "calculate_next_attempt_delay", autospec=True, return_value=dt.timedelta(minutes=5)
+    )
+    def test_new_dispatch_drops_pending_ecs_retry(self, _, mock_executor):
+        mock_executor.max_run_task_attempts = "2"
+        self._dispatch(mock_executor, "first")
+        mock_executor.ecs.run_task.return_value = {"tasks": [self._launched(ARN1)], "failures": []}
+        mock_executor.attempt_workload_runs()
+        mock_executor.ecs.describe_tasks.return_value = {"tasks": [self._stopped(ARN1)], "failures": []}
+        mock_executor.sync_running_workloads()
+        assert [queued.command for queued in mock_executor.pending_workloads] == [["airflow", "first"]]
+
+        self._dispatch(mock_executor, "second")
+
+        assert [queued.command for queued in mock_executor.pending_workloads] == [["airflow", "second"]]
+
+    @pytest.mark.parametrize(
+        ("exit_code", "max_attempts"),
+        [(1, "1"), (1, "2"), (0, "1")],
+        ids=["failed-last-attempt", "failed-with-attempts-left", "succeeded"],
+    )
+    def test_earlier_dispatch_exit_is_ignored_while_newer_dispatch_waits(
+        self, mock_executor, exit_code, max_attempts
+    ):
+        mock_executor.max_run_task_attempts = max_attempts
+        self._dispatch(mock_executor, "first")
+        mock_executor.ecs.run_task.return_value = {"tasks": [self._launched(ARN1)], "failures": []}
+        mock_executor.attempt_workload_runs()
+        mock_executor.get_event_buffer()
+        self._dispatch(mock_executor, "second")
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped(ARN1, exit_code)],
+            "failures": [],
+        }
+
+        mock_executor.sync_running_workloads()
+
+        assert [queued.command for queued in mock_executor.pending_workloads] == [["airflow", "second"]]
+        assert not mock_executor.active_workers.get_all_arns()
+        assert mock_executor.get_event_buffer() == {}
+        assert self.key in mock_executor.running
+
+    @mock.patch.object(
+        ecs_executor, "calculate_next_attempt_delay", autospec=True, return_value=dt.timedelta(0)
+    )
+    def test_earlier_dispatch_exit_is_ignored_after_newer_dispatch_fails_to_launch(self, _, mock_executor):
+        mock_executor.max_run_task_attempts = "2"
+        self._dispatch(mock_executor, "first")
+        mock_executor.ecs.run_task.return_value = {"tasks": [self._launched(ARN1)], "failures": []}
+        mock_executor.attempt_workload_runs()
+        self._dispatch(mock_executor, "second")
+        mock_executor.ecs.run_task.return_value = {
+            "tasks": [],
+            "failures": [{"arn": ARN2, "reason": "RESOURCE:MEMORY"}],
+        }
+        mock_executor.attempt_workload_runs()
+        mock_executor.attempt_workload_runs()
+        assert not mock_executor.pending_workloads
+        mock_executor.get_event_buffer()
+        mock_executor.ecs.describe_tasks.return_value = {"tasks": [self._stopped(ARN1)], "failures": []}
+
+        mock_executor.sync_running_workloads()
+
+        assert not mock_executor.pending_workloads
+        assert not mock_executor.active_workers.get_all_arns()
+        assert mock_executor.get_event_buffer() == {}
+
+    def test_superseded_run_task_launch_is_stopped(self, concurrent_executor):
+        releases = {"first": threading.Event(), "second": threading.Event()}
+
+        def run_task(**kwargs):
+            submission = kwargs["overrides"]["containerOverrides"][0]["command"][-1]
+            releases[submission].wait(timeout=10)
+            if submission == "first":
+                return {"tasks": [self._launched(f"{ARN1}-a"), self._launched(f"{ARN1}-b")], "failures": []}
+            return {"tasks": [self._launched(ARN2)], "failures": []}
+
+        concurrent_executor.ecs.run_task.side_effect = run_task
+        error = ClientError({"Error": {"Code": "ServerException", "Message": "unavailable"}}, "StopTask")
+        concurrent_executor.ecs.stop_task.side_effect = [error, {}]
+        self._dispatch(concurrent_executor, "first")
+        concurrent_executor.attempt_workload_runs()
+        self._dispatch(concurrent_executor, "second")
+        concurrent_executor.attempt_workload_runs()
+
+        self._release_in_order(concurrent_executor, releases, ["second", "first"])
+
+        stopped = [call.kwargs["task"] for call in concurrent_executor.ecs.stop_task.call_args_list]
+        assert stopped == [f"{ARN1}-a", f"{ARN1}-b"]
+        assert concurrent_executor.active_workers.get_all_arns() == [ARN2]
+
+    @pytest.mark.parametrize(
+        "order", [["second", "first"], ["first", "second"]], ids=["current-first", "superseded-first"]
+    )
+    def test_superseded_launch_sharing_client_token_keeps_running(self, concurrent_executor, order):
+        concurrent_executor.run_task_kwargs["clientToken"] = "same-request"
+        releases = {"first": threading.Event(), "second": threading.Event()}
+
+        def run_task(**kwargs):
+            releases[kwargs["overrides"]["containerOverrides"][0]["command"][-1]].wait(timeout=10)
+            return {"tasks": [self._launched(ARN1)], "failures": []}
+
+        concurrent_executor.ecs.run_task.side_effect = run_task
+        self._dispatch(concurrent_executor, "first")
+        concurrent_executor.attempt_workload_runs()
+        self._dispatch(concurrent_executor, "second")
+        concurrent_executor.attempt_workload_runs()
+
+        self._release_in_order(concurrent_executor, releases, order)
+
+        concurrent_executor.ecs.stop_task.assert_not_called()
+        assert concurrent_executor.active_workers.get_all_arns() == [ARN1]
 
 
 class TestEcsExecutorConfig:
@@ -2322,28 +2489,28 @@ class TestEcsExecutorConfig:
         assert AwsEcsExecutor is AwsEcsExecutorShortPath
 
 
+@pytest.fixture
+def callback_workload():
+    from airflow.executors.workloads import ExecuteCallback
+    from airflow.executors.workloads.base import BundleInfo
+    from airflow.executors.workloads.callback import CallbackDTO, CallbackFetchMethod
+
+    callback_data = CallbackDTO(
+        id="12345678-1234-5678-1234-567812345678",
+        fetch_method=CallbackFetchMethod.IMPORT_PATH,
+        data={"path": "test.module.alert_func", "kwargs": {}},
+    )
+    return ExecuteCallback(
+        callback=callback_data,
+        dag_rel_path="test.py",
+        bundle_info=BundleInfo(name="test_bundle", version="1.0"),
+        token="test_token",
+        log_path="test.log",
+    )
+
+
 class TestEcsExecutorCallbackSupport:
     """Tests for ExecuteCallback support in the ECS Executor."""
-
-    @pytest.fixture
-    def callback_workload(self):
-        """Create a mock ExecuteCallback workload for testing."""
-        from airflow.executors.workloads import ExecuteCallback
-        from airflow.executors.workloads.base import BundleInfo
-        from airflow.executors.workloads.callback import CallbackDTO, CallbackFetchMethod
-
-        callback_data = CallbackDTO(
-            id="12345678-1234-5678-1234-567812345678",
-            fetch_method=CallbackFetchMethod.IMPORT_PATH,
-            data={"path": "test.module.alert_func", "kwargs": {}},
-        )
-        return ExecuteCallback(
-            callback=callback_data,
-            dag_rel_path="test.py",
-            bundle_info=BundleInfo(name="test_bundle", version="1.0"),
-            token="test_token",
-            log_path="test.log",
-        )
 
     @pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="Test requires Airflow 3.3+")
     def test_supports_callbacks_attribute(self, mock_executor):
@@ -2494,6 +2661,7 @@ class TestTaskIdentity:
         ti = mock.Mock(
             spec=TaskInstance,
             id=source.id,
+            execution_id=None,
             key=source.key,
             state=TaskInstanceState.RUNNING,
             try_number=source.try_number,
@@ -2543,3 +2711,584 @@ class TestTaskIdentity:
         mock_executor.ecs.describe_tasks.assert_not_called()
         assert not mock_executor.running
         assert not mock_executor.get_event_buffer()
+
+
+class TestFailureCause:
+    queued_dttm = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+
+    @staticmethod
+    def _stopped_task(stop_code: str | None, started: bool) -> dict[str, Any]:
+        task: dict[str, Any] = {
+            "taskArn": ARN1,
+            "lastStatus": "STOPPED",
+            "desiredStatus": "STOPPED",
+            "stoppedReason": "Your Spot Task was interrupted.",
+            "containers": [{"name": "container-name", "lastStatus": "STOPPED"}],
+        }
+        if started:
+            task["startedAt"] = 1
+            task["containers"][0]["exitCode"] = 137
+        if stop_code is not None:
+            task["stopCode"] = stop_code
+        return task
+
+    @staticmethod
+    def _launch_on_ecs(executor: AwsEcsExecutor, *arns: str) -> None:
+        executor.ecs.run_task.return_value = {
+            "tasks": [
+                {"taskArn": arn, "lastStatus": "PENDING", "desiredStatus": "RUNNING", "containers": []}
+                for arn in arns
+            ],
+            "failures": [],
+        }
+        executor.attempt_workload_runs()
+
+    @classmethod
+    def _fail_on_ecs(
+        cls, executor: AwsEcsExecutor, workload: ExecuteTask | ExecuteCallback, ecs_task: dict[str, Any]
+    ) -> None:
+        executor.queue_workload(workload, session=None)
+        executor._process_workloads([workload])
+        cls._launch_on_ecs(executor, ARN1)
+        executor.max_run_task_attempts = "1"
+        executor.ecs.describe_tasks.return_value = {"tasks": [ecs_task], "failures": []}
+        executor.sync_running_workloads()
+
+    @staticmethod
+    def _disruption(key: TaskInstanceUuid, queued_dttm: dt.datetime, task_arn: str) -> WorkerDisruption:
+        # Only a core that verifies disruptions takes the worker identity.
+        worker = {"worker_id": task_arn} if ecs_executor._core_binds_execution_recovery() else {}
+        return WorkerDisruption(key, queued_dttm, **worker)
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "get_task_failure_info"), reason="Requires the task failure cause contract"
+    )
+    @pytest.mark.parametrize("native_key", [True, False])
+    @pytest.mark.parametrize(
+        ("stop_code", "started", "failure_kind", "reason_type"),
+        [
+            pytest.param("SpotInterruption", True, "infra", StrEnum, id="spot-running"),
+            pytest.param("SpotInterruption", False, "infra", StrEnum, id="spot-before-start"),
+            pytest.param("EssentialContainerExited", True, None, str, id="container-exited"),
+            pytest.param("TaskFailedToStart", False, None, str, id="failed-to-start"),
+            pytest.param("UserInitiated", True, None, str, id="user-initiated"),
+            pytest.param("ServiceSchedulerInitiated", True, None, str, id="service-scheduler-initiated"),
+            pytest.param("TerminationNotice", True, None, str, id="termination-notice"),
+            pytest.param("InfrastructureHealth", True, None, str, id="infrastructure-health"),
+            pytest.param("FutureStopCode", True, None, str, id="unknown-code"),
+            pytest.param("spotinterruption", True, None, str, id="case-sensitive-code"),
+            pytest.param("", True, None, str, id="empty-code"),
+            pytest.param(None, True, None, str, id="missing-code-running"),
+            pytest.param(None, False, None, str, id="missing-code-before-start"),
+        ],
+    )
+    def test_failure_reports_stop_code(
+        self,
+        mock_executor: AwsEcsExecutor,
+        task_identity_workloads: list[ExecuteTask],
+        monkeypatch: pytest.MonkeyPatch,
+        native_key: bool,
+        stop_code: str | None,
+        started: bool,
+        failure_kind: str | None,
+        reason_type: type[str],
+    ) -> None:
+        if not native_key:
+            monkeypatch.setattr(AwsEcsExecutor, "supports_task_instance_uuid", False)
+        workload = task_identity_workloads[0]
+        workload.ti = workload.ti.model_copy(update={"queued_dttm": self.queued_dttm})
+        key = TaskInstanceUuid(workload.ti.id) if native_key else workload.ti.key
+
+        with mock.patch.object(
+            mock_executor, "fail", wraps=mock_executor.fail, spec=mock_executor.fail
+        ) as fail:
+            self._fail_on_ecs(
+                executor=mock_executor,
+                workload=workload,
+                ecs_task=self._stopped_task(stop_code=stop_code, started=started),
+            )
+
+        state, marker = mock_executor.get_event_buffer()[key]
+        assert state == TaskInstanceState.FAILED
+        if (
+            hasattr(BaseExecutor, "fail_for_worker_disruption")
+            and isinstance(key, TaskInstanceUuid)
+            and started
+            and stop_code == "SpotInterruption"
+        ):
+            assert marker == self._disruption(key, self.queued_dttm, ARN1)
+        else:
+            assert marker is None
+        info = mock_executor.get_task_failure_info(key)
+        if stop_code is None:
+            assert info is None
+            return
+        assert info is not None
+        assert info[0] is (TaskFailureKind(failure_kind) if failure_kind else None)
+        assert info[1] == stop_code
+        assert isinstance(fail.call_args.kwargs["reason"], reason_type)
+        assert isinstance(info[1], str)
+        assert json.loads(json.dumps({"reason": info[1]})) == {"reason": stop_code}
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "get_task_failure_info"), reason="Requires the task failure cause contract"
+    )
+    @pytest.mark.parametrize("stop_code", ["SpotInterruption", "FutureStopCode", None])
+    def test_callback_failure_reports_no_cause(
+        self, mock_executor: AwsEcsExecutor, callback_workload: ExecuteCallback, stop_code: str | None
+    ) -> None:
+        key = callback_workload.callback.key
+        self._fail_on_ecs(mock_executor, callback_workload, self._stopped_task(stop_code, started=True))
+
+        assert mock_executor.get_event_buffer()[key] == (CallbackState.FAILED, None)
+        assert mock_executor.get_task_failure_info(key) is None
+
+    @pytest.mark.skipif(not hasattr(BaseExecutor, "get_task_failure_info"), reason="Requires failure causes")
+    @pytest.mark.parametrize(
+        "unconfirmed",
+        [
+            "missing-dispatch",
+            "wrong-uuid",
+            "only-sidecar-failed",
+            "multiple-arns",
+            "client-token",
+            "old-core",
+        ],
+    )
+    def test_unconfirmed_spot_remains_diagnostic(
+        self, mock_executor, task_identity_workloads, monkeypatch, unconfirmed
+    ):
+        workload = task_identity_workloads[0]
+        if unconfirmed != "missing-dispatch":
+            workload.ti = workload.ti.model_copy(update={"queued_dttm": self.queued_dttm})
+        if unconfirmed == "old-core":
+            monkeypatch.delattr(BaseExecutor, "fail_for_worker_disruption", raising=False)
+        key = TaskInstanceUuid(workload.ti.id if unconfirmed != "wrong-uuid" else uuid4())
+        config = {"clientToken": "same-request"} if unconfirmed == "client-token" else {}
+        mock_executor.execute_async(key=key, command=[workload], executor_config=config)
+        arns = (ARN1, ARN2) if unconfirmed == "multiple-arns" else (ARN1,)
+        self._launch_on_ecs(mock_executor, *arns)
+        stopped = self._stopped_task("SpotInterruption", started=True)
+        if unconfirmed == "only-sidecar-failed":
+            stopped["containers"][0]["exitCode"] = 0
+            stopped["containers"].append({"name": "sidecar", "exitCode": 137})
+        mock_executor.max_run_task_attempts = "1"
+        mock_executor.ecs.describe_tasks.return_value = {"tasks": [stopped], "failures": []}
+        mock_executor.sync_running_workloads()
+
+        assert mock_executor.get_event_buffer()[key] == (TaskInstanceState.FAILED, None)
+        assert mock_executor.get_task_failure_info(key) == (TaskFailureKind.INFRA, "SpotInterruption")
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
+    )
+    @mock.patch.object(
+        ecs_executor, "calculate_next_attempt_delay", autospec=True, return_value=dt.timedelta(0)
+    )
+    @pytest.mark.parametrize(
+        ("first_stop", "started"),
+        [("SpotInterruption", False), ("SpotInterruption", True), ("EssentialContainerExited", True)],
+        ids=["stopped-before-start", "spot-after-start", "exited-after-start"],
+    )
+    def test_ecs_reattempt_after_launched_task_cannot_report_dispatch(
+        self, _, mock_executor, task_identity_workloads, first_stop, started
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        key = TaskInstanceUuid(workload.ti.id)
+        mock_executor.max_run_task_attempts = "2"
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        self._launch_on_ecs(mock_executor, ARN1)
+        first = self._stopped_task(first_stop, started=started)
+        mock_executor.ecs.describe_tasks.return_value = {"tasks": [first], "failures": []}
+        mock_executor.sync_running_workloads()
+        self._launch_on_ecs(mock_executor, ARN2)
+        mock_executor.get_event_buffer()
+
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [first],
+            "failures": [{"reason": "MISSING"}],
+        }
+        mock_executor.sync_running_workloads()
+        assert mock_executor.get_event_buffer() == {}
+        assert mock_executor.active_workers.get_all_arns() == [ARN2]
+
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [{**self._stopped_task("SpotInterruption", started=True), "taskArn": ARN2}],
+            "failures": [],
+        }
+        mock_executor.sync_running_workloads()
+
+        assert mock_executor.get_event_buffer()[key] == (TaskInstanceState.FAILED, None)
+        assert mock_executor.get_task_failure_info(key) == (TaskFailureKind.INFRA, "SpotInterruption")
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
+    )
+    @mock.patch.object(
+        ecs_executor, "calculate_next_attempt_delay", autospec=True, return_value=dt.timedelta(0)
+    )
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "opted-in",
+            "not-opted-in",
+            "opt-in-absent",
+            "missing-dispatch",
+            "before-start",
+            "other-stop-code",
+            "only-sidecar-failed",
+            "old-core",
+        ],
+    )
+    def test_only_opted_in_confirmed_disruption_skips_ecs_relaunch(
+        self, _, mock_executor, task_identity_workloads, monkeypatch, case
+    ):
+        workload = task_identity_workloads[0]
+        if case != "missing-dispatch":
+            workload.ti.queued_dttm = self.queued_dttm
+        if case == "opt-in-absent":
+            # A core without the field builds the workload without it.
+            workload.ti.__dict__.pop("allow_infra_retries", None)
+        elif case != "not-opted-in":
+            workload.ti.allow_infra_retries = True
+        if case == "old-core":
+            monkeypatch.delattr(BaseExecutor, "fail_for_worker_disruption")
+        key = TaskInstanceUuid(workload.ti.id)
+        mock_executor.max_run_task_attempts = "3"
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        self._launch_on_ecs(mock_executor, ARN1)
+        mock_executor.get_event_buffer()
+        stop_code = "EssentialContainerExited" if case == "other-stop-code" else "SpotInterruption"
+        stopped = self._stopped_task(stop_code, started=case != "before-start")
+        if case == "only-sidecar-failed":
+            stopped["containers"][0]["exitCode"] = 0
+            stopped["containers"].append({"name": "sidecar", "exitCode": 137})
+        mock_executor.ecs.describe_tasks.return_value = {"tasks": [stopped], "failures": []}
+
+        mock_executor.sync_running_workloads()
+
+        assert not mock_executor.active_workers.get_all_arns()
+        if case == "opted-in":
+            assert mock_executor.get_event_buffer() == {
+                key: (TaskInstanceState.FAILED, self._disruption(key, self.queued_dttm, ARN1))
+            }
+            assert not mock_executor.pending_workloads
+        else:
+            assert mock_executor.get_event_buffer() == {}
+            assert [queued.attempt_number for queued in mock_executor.pending_workloads] == [2]
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
+    )
+    @mock.patch.object(
+        ecs_executor, "calculate_next_attempt_delay", autospec=True, return_value=dt.timedelta(0)
+    )
+    @pytest.mark.parametrize(
+        ("run_task_result", "keeps_dispatch"),
+        [
+            pytest.param(
+                {"tasks": [], "failures": [{"arn": ARN1, "reason": "RESOURCE:MEMORY"}]},
+                True,
+                id="no-task-created",
+            ),
+            pytest.param(ReadTimeoutError(endpoint_url="https://ecs"), False, id="no-response"),
+            pytest.param(
+                ClientError({"Error": {"Code": "ServerException", "Message": "unavailable"}}, "RunTask"),
+                False,
+                id="server-error",
+            ),
+        ],
+    )
+    def test_run_task_retry_keeps_dispatch_only_if_no_task_was_created(
+        self, _, mock_executor, task_identity_workloads, run_task_result, keeps_dispatch
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        key = TaskInstanceUuid(workload.ti.id)
+        mock_executor.max_run_task_attempts = "2"
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        workload.ti.queued_dttm += dt.timedelta(minutes=1)
+        if isinstance(run_task_result, Exception):
+            mock_executor.ecs.run_task.side_effect = run_task_result
+        else:
+            mock_executor.ecs.run_task.return_value = run_task_result
+        mock_executor.attempt_workload_runs()
+        mock_executor.ecs.run_task.side_effect = None
+        self._launch_on_ecs(mock_executor, ARN1)
+        mock_executor.get_event_buffer()
+
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped_task("SpotInterruption", started=True)],
+            "failures": [],
+        }
+        mock_executor.sync_running_workloads()
+
+        report = self._disruption(key, self.queued_dttm, ARN1) if keeps_dispatch else None
+        assert mock_executor.get_event_buffer()[key] == (TaskInstanceState.FAILED, report)
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
+    )
+    @pytest.mark.parametrize("second_arn", [ARN1, ARN2], ids=["ambiguous-reused-arn", "superseded-arn"])
+    def test_late_stop_does_not_authorize_redispatch(
+        self, mock_executor, task_identity_workloads, second_arn
+    ):
+        workload = task_identity_workloads[0]
+        key = TaskInstanceUuid(workload.ti.id)
+        for i, arn in enumerate((ARN1, second_arn)):
+            workload.ti.queued_dttm = self.queued_dttm + dt.timedelta(minutes=i)
+            mock_executor.queue_workload(workload, session=None)
+            mock_executor._process_workloads([workload])
+            self._launch_on_ecs(mock_executor, arn)
+            mock_executor.get_event_buffer()
+        mock_executor.max_run_task_attempts = "1"
+        stopped = self._stopped_task("SpotInterruption", started=True)
+        mock_executor.ecs.describe_tasks.return_value = {"tasks": [stopped], "failures": []}
+        mock_executor.sync_running_workloads()
+
+        if second_arn == ARN1:
+            assert mock_executor.get_event_buffer()[key] == (TaskInstanceState.FAILED, None)
+        else:
+            assert mock_executor.get_event_buffer() == {}
+            assert mock_executor.active_workers.get_all_arns() == [second_arn]
+            mock_executor.ecs.describe_tasks.return_value["tasks"] = [{**stopped, "taskArn": second_arn}]
+            mock_executor.sync_running_workloads()
+            assert mock_executor.get_event_buffer()[key] == (
+                TaskInstanceState.FAILED,
+                self._disruption(key, workload.ti.queued_dttm, second_arn),
+            )
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "get_task_key") or not hasattr(TaskInstanceUuid, "for_execution"),
+        reason="Requires replacement execution identities",
+    )
+    def test_replacement_execution_key_is_preserved_through_dispatch_and_report(
+        self, mock_executor, task_identity_workloads
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        workload.ti.execution_id = uuid4()
+        key = TaskInstanceUuid.for_execution(workload.ti.id, workload.ti.execution_id)
+        assert key.execution_id != key.id
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        self._launch_on_ecs(mock_executor, ARN1)
+        assert mock_executor.get_event_buffer()[key] == (TaskInstanceState.RUNNING, ARN1)
+
+        mock_executor.max_run_task_attempts = "1"
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped_task("SpotInterruption", started=True)],
+            "failures": [],
+        }
+        mock_executor.sync_running_workloads()
+
+        assert mock_executor.get_event_buffer()[key] == (
+            TaskInstanceState.FAILED,
+            self._disruption(key, self.queued_dttm, ARN1),
+        )
+
+    def test_execution_recovery_capability_requires_core_verification_contract(self, monkeypatch):
+        contract = hasattr(BaseExecutor, "is_verified_worker_disruption") and hasattr(
+            BaseExecutor, "supports_task_execution_recovery"
+        )
+        assert AwsEcsExecutor.supports_task_execution_recovery is bool(
+            contract and AwsEcsExecutor.supports_task_instance_uuid
+        )
+        monkeypatch.delattr(BaseExecutor, "is_verified_worker_disruption", raising=False)
+        assert not ecs_executor._core_binds_execution_recovery()
+
+    @staticmethod
+    def _stub_verifying_core(monkeypatch: pytest.MonkeyPatch, report: Callable[..., None]) -> None:
+        monkeypatch.setattr(BaseExecutor, "fail_for_worker_disruption", report, raising=False)
+        monkeypatch.setattr(
+            BaseExecutor, "is_verified_worker_disruption", lambda self, info: False, raising=False
+        )
+        monkeypatch.setattr(BaseExecutor, "supports_task_execution_recovery", False, raising=False)
+
+    @staticmethod
+    def _verifying_report(
+        key: TaskInstanceUuid, queued_dttm: dt.datetime, worker_id: str | None
+    ) -> SimpleNamespace:
+        # The disruption a verifying core passes to is_verified_worker_disruption.
+        return SimpleNamespace(attempt=key, queued_dttm=queued_dttm, worker_id=worker_id)
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "get_task_failure_info"), reason="Requires the task failure cause contract"
+    )
+    @pytest.mark.parametrize("takes_worker", [True, False])
+    def test_disruption_report_passes_worker_only_to_core_that_binds_it(
+        self, mock_executor, task_identity_workloads, monkeypatch, takes_worker
+    ):
+        reports: list[dict[str, Any]] = []
+
+        def report(self, key, *, queued_dttm, reason, worker_id=None):
+            reports.append({"key": key, "queued_dttm": queued_dttm, "reason": reason, "worker_id": worker_id})
+
+        def report_without_worker(self, key, *, queued_dttm, reason):
+            reports.append({"key": key, "queued_dttm": queued_dttm, "reason": reason})
+
+        self._stub_verifying_core(monkeypatch, report if takes_worker else report_without_worker)
+        assert ecs_executor._core_binds_execution_recovery() is takes_worker
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+
+        self._fail_on_ecs(mock_executor, workload, self._stopped_task("SpotInterruption", started=True))
+
+        expected = {
+            "key": TaskInstanceUuid(workload.ti.id),
+            "queued_dttm": self.queued_dttm,
+            "reason": "SpotInterruption",
+        }
+        assert reports == [{**expected, "worker_id": ARN1} if takes_worker else expected]
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
+    )
+    @pytest.mark.parametrize("last_status", ["DEACTIVATING", "STOPPING", "DEPROVISIONING"])
+    def test_spot_stop_is_judged_from_stopped_description(
+        self, mock_executor, task_identity_workloads, last_status
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        key = TaskInstanceUuid(workload.ti.id)
+        stopped = self._stopped_task("SpotInterruption", started=True)
+        self._fail_on_ecs(mock_executor, workload, {**stopped, "lastStatus": last_status})
+        assert mock_executor.get_event_buffer() == {key: (TaskInstanceState.RUNNING, ARN1)}
+
+        mock_executor.ecs.describe_tasks.return_value = {"tasks": [stopped], "failures": []}
+        mock_executor.sync_running_workloads()
+
+        assert mock_executor.get_event_buffer()[key] == (
+            TaskInstanceState.FAILED,
+            self._disruption(key, self.queued_dttm, ARN1),
+        )
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
+    )
+    def test_disruption_is_verified_only_against_retained_dispatch(
+        self, mock_executor, task_identity_workloads
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        key = TaskInstanceUuid(workload.ti.id)
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        self._launch_on_ecs(mock_executor, ARN1)
+        mock_executor.get_event_buffer()
+        reported = self._verifying_report(key, self.queued_dttm, ARN1)
+        assert not mock_executor.is_verified_worker_disruption(reported)
+
+        mock_executor.max_run_task_attempts = "1"
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped_task("SpotInterruption", started=True)],
+            "failures": [],
+        }
+        mock_executor.sync_running_workloads()
+
+        mock_executor.get_event_buffer()
+        assert mock_executor.is_verified_worker_disruption(reported)
+        stale = self.queued_dttm - dt.timedelta(minutes=1)
+        assert not mock_executor.is_verified_worker_disruption(self._verifying_report(key, stale, ARN1))
+        assert not mock_executor.is_verified_worker_disruption(
+            self._verifying_report(key, self.queued_dttm, ARN2)
+        )
+        assert not mock_executor.is_verified_worker_disruption(
+            self._verifying_report(key, self.queued_dttm, None)
+        )
+        assert not mock_executor.is_verified_worker_disruption(
+            self._verifying_report(TaskInstanceUuid(uuid4()), self.queued_dttm, ARN1)
+        )
+
+        workload.ti.queued_dttm = self.queued_dttm + dt.timedelta(minutes=1)
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        assert not mock_executor.is_verified_worker_disruption(reported)
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
+    )
+    @pytest.mark.parametrize("stop_code", ["TerminationNotice", "FutureStopCode"])
+    def test_unconfirmed_stop_retains_no_verification(
+        self, mock_executor, task_identity_workloads, stop_code
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        key = TaskInstanceUuid(workload.ti.id)
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        self._launch_on_ecs(mock_executor, ARN1)
+        mock_executor.max_run_task_attempts = "1"
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped_task(stop_code, started=True)],
+            "failures": [],
+        }
+        mock_executor.sync_running_workloads()
+
+        assert not mock_executor.is_verified_worker_disruption(
+            self._verifying_report(key, self.queued_dttm, ARN1)
+        )
+
+    @pytest.mark.parametrize("stop_code", ["SpotInterruption", "FutureStopCode", None])
+    def test_core_without_cause_contract_gets_plain_fail(
+        self,
+        mock_executor: AwsEcsExecutor,
+        monkeypatch: pytest.MonkeyPatch,
+        stop_code: str | None,
+    ) -> None:
+        failed: list[tuple[TaskInstanceKey, Any]] = []
+
+        def fail_before_cause_contract(self: AwsEcsExecutor, key: TaskInstanceKey, info: Any = None) -> None:
+            failed.append((key, info))
+
+        monkeypatch.setattr(ecs_executor, "_SUPPORTS_FAILURE_CAUSE", False)
+        # Such a core never imports the failure cause names into the executor module.
+        monkeypatch.delattr(ecs_executor, "TaskInstanceUuid", raising=False)
+        monkeypatch.delattr(ecs_executor, "TaskFailureKind", raising=False)
+        monkeypatch.setattr(AwsEcsExecutor, "fail", fail_before_cause_contract)
+        key = TaskInstanceKey("dag", "task", "run", 1)
+        mock_executor.execute_async(key=key, command=_generate_mock_cmd())
+        self._launch_on_ecs(mock_executor, ARN1)
+        assert mock_executor.get_event_buffer() == {key: (TaskInstanceState.RUNNING, ARN1)}
+        mock_executor.max_run_task_attempts = "1"
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped_task(stop_code=stop_code, started=True)],
+            "failures": [],
+        }
+
+        mock_executor.sync_running_workloads()
+
+        assert failed == [(key, None)]
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
+    )
+    def test_disruption_evidence_is_kept_only_until_its_event_is_consumed(
+        self, mock_executor, task_identity_workloads
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        key = TaskInstanceUuid(workload.ti.id)
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        self._launch_on_ecs(mock_executor, ARN1)
+        mock_executor.get_event_buffer()
+        mock_executor.max_run_task_attempts = "1"
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped_task("SpotInterruption", started=True)],
+            "failures": [],
+        }
+        mock_executor.sync()
+
+        # The scheduler returns an event it could not process to the buffer.
+        mock_executor.event_buffer[key] = mock_executor.get_event_buffer()[key]
+        mock_executor.sync()
+        assert key in mock_executor._confirmed_disruptions
+
+        mock_executor.get_event_buffer()
+        mock_executor.sync()
+        assert key not in mock_executor._confirmed_disruptions

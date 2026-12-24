@@ -123,6 +123,44 @@ provider package.
 .. note::
    ``exec_config`` is an optional parameter that can be provided to operators. It is a dictionary type and in the context of the ECS Executor it represents a ``run_task_kwargs`` configuration which is then updated over-top of the ``run_task_kwargs`` specified in Airflow config above (if present). It is a recursive update which essentially applies Python update to each nested dictionary in the configuration. Loosely approximated as: ``run_task_kwargs.update(exec_config)``
 
+Failure causes
+--------------
+
+When a task fails on its last ECS attempt, the ECS Executor reports the ``stopCode`` of that ECS
+task as the failure reason, on Airflow versions that accept failure causes from executors. ECS sets
+``SpotInterruption`` when Spot capacity is unavailable or reclaimed, so that code is also reported as
+an ``infra`` failure. Other stop codes leave the failure kind unset. Failure listeners receive both
+values; the ``ti_failures`` and ``operator_failures`` metrics carry only the kind. A failure cause
+alone does not change retries.
+
+On Airflow versions that support worker disruption reports, the executor can also confirm that ECS
+interrupted a running Airflow worker. It matches the stopped task ARN to the original Airflow attempt
+UUID and queue timestamp from submission, and requires ``SpotInterruption``, ``startedAt``, and a
+failed exit from the configured worker container. A replacement try requires the task to opt in with
+``allow_infra_retries=True`` and the scheduler to have budget under ``[core] max_infra_retries``.
+A Spot capacity shortage before startup, a failed sidecar alone, or a callback cannot qualify.
+Adopted tasks, multi-task submissions, RunTask calls that returned no response or a server error, and
+caller-supplied ``clientToken`` values do not prove which dispatch started the worker. For a task that
+opted in, on a scheduler whose ``[core] max_infra_retries`` is above zero, a confirmed disruption is
+reported on its first stop instead of being relaunched under ``max_run_task_attempts``, because the API
+server rejects a relaunched worker once the interrupted one has marked its task instance running. This
+also applies to a worker interrupted just before that point, which a relaunch could have run. Other tasks
+and failures still use ``max_run_task_attempts``, so a task that did not opt in shows a disruption only
+when ``max_run_task_attempts`` is 1. A retry keeps the dispatch only after a RunTask call that created no
+ECS task, so only the one ECS task launched for a dispatch can report its disruption. A Spot stop of a
+started task is judged from its ``STOPPED`` description.
+
+On cores that ask the executor to verify a disruption (``is_verified_worker_disruption``), the executor accepts it
+only when the attempt key, the queue timestamp and the task ARN match the evidence it retained at the confirmed
+stop. Evidence is dropped once the scheduler has processed its event, or when the same key is dispatched again,
+so a late stop of an older task cannot authorize a new dispatch. The executor advertises
+``supports_task_execution_recovery`` only on a core that provides this verification and the ``worker_id``
+argument; on any other core it stays off.
+
+The provider exposes ``EcsFailureReason.SPOT_INTERRUPTION`` from
+``airflow.providers.amazon.aws.executors.ecs.ecs_executor`` as a ``StrEnum``. Its wire value remains
+``SpotInterruption``; unrecognized stop codes remain strings.
+
 .. _dockerfile_for_ecs_executor:
 
 .. include:: general.rst
