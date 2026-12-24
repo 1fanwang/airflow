@@ -2937,8 +2937,24 @@ class TestFailureCause:
     @mock.patch.object(
         ecs_executor, "calculate_next_attempt_delay", autospec=True, return_value=dt.timedelta(0)
     )
-    def test_submission_after_lost_run_task_response_cannot_report_dispatch(
-        self, _, mock_executor, task_identity_workloads
+    @pytest.mark.parametrize(
+        ("run_task_result", "keeps_dispatch"),
+        [
+            pytest.param(
+                {"tasks": [], "failures": [{"arn": ARN1, "reason": "RESOURCE:MEMORY"}]},
+                True,
+                id="no-task-created",
+            ),
+            pytest.param(ReadTimeoutError(endpoint_url="https://ecs"), False, id="no-response"),
+            pytest.param(
+                ClientError({"Error": {"Code": "ServerException", "Message": "unavailable"}}, "RunTask"),
+                False,
+                id="server-error",
+            ),
+        ],
+    )
+    def test_run_task_retry_keeps_dispatch_only_if_no_task_was_created(
+        self, _, mock_executor, task_identity_workloads, run_task_result, keeps_dispatch
     ):
         workload = task_identity_workloads[0]
         workload.ti.queued_dttm = self.queued_dttm
@@ -2946,7 +2962,11 @@ class TestFailureCause:
         mock_executor.max_run_task_attempts = "2"
         mock_executor.queue_workload(workload, session=None)
         mock_executor._process_workloads([workload])
-        mock_executor.ecs.run_task.side_effect = ReadTimeoutError(endpoint_url="https://ecs")
+        workload.ti.queued_dttm += dt.timedelta(minutes=1)
+        if isinstance(run_task_result, Exception):
+            mock_executor.ecs.run_task.side_effect = run_task_result
+        else:
+            mock_executor.ecs.run_task.return_value = run_task_result
         mock_executor.attempt_workload_runs()
         mock_executor.ecs.run_task.side_effect = None
         self._launch_on_ecs(mock_executor, ARN1)
@@ -2958,7 +2978,8 @@ class TestFailureCause:
         }
         mock_executor.sync_running_workloads()
 
-        assert mock_executor.get_event_buffer()[key] == (TaskInstanceState.FAILED, None)
+        report = self._disruption(key, self.queued_dttm, ARN1) if keeps_dispatch else None
+        assert mock_executor.get_event_buffer()[key] == (TaskInstanceState.FAILED, report)
 
     @pytest.mark.skipif(
         not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"

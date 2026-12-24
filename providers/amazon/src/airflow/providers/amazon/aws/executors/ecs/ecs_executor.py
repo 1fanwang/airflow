@@ -697,6 +697,10 @@ class AwsEcsExecutor(BaseExecutor):
                 self.pending_workloads.append(ecs_task)
                 return
             failure_reasons.append(str(e))
+            http_status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+            if error_code == "ServerException" or http_status >= 500:
+                # ECS can return a server error after it started a worker for this submission.
+                ecs_task.queued_dttm = None
         except Exception as e:
             # Failed to even get a response back from the Boto3 API or something else went
             # wrong.  For any possible failure we want to add the exception reasons to the

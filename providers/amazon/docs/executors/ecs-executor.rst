@@ -139,8 +139,8 @@ UUID and queue timestamp from submission, and requires ``SpotInterruption``, ``s
 failed exit from the configured worker container. A replacement try requires the task to opt in with
 ``allow_infra_retries=True`` and the scheduler to have budget under ``[core] max_infra_retries``.
 A Spot capacity shortage before startup, a failed sidecar alone, or a callback cannot qualify.
-Adopted tasks, multi-task submissions, RunTask calls that returned no response and caller-supplied
-``clientToken`` values do not prove which dispatch started the worker. ECS still uses
+Adopted tasks, multi-task submissions, RunTask calls that returned no response or a server error, and
+caller-supplied ``clientToken`` values do not prove which dispatch started the worker. ECS still uses
 ``max_run_task_attempts`` first, and an ECS reattempt carries the dispatch only when the previous ECS
 task never started. A Spot stop of a started task is judged from its ``STOPPED`` description.
 
