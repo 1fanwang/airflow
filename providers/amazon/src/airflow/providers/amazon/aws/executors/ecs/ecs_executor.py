@@ -518,22 +518,16 @@ class AwsEcsExecutor(BaseExecutor):
             and task.last_status != "STOPPED"
         )
 
-    def _has_newer_dispatch(self, key: WorkloadKey) -> bool:
-        # While an ECS task of the key is tracked, any other live submission of the key is a newer dispatch.
-        return any(queued.key == key for queued in self.pending_workloads) or any(
-            submission.key == key and not submission.superseded
-            for submission in self._run_task_futures.values()
-        )
-
     def _retire_if_superseded(self, task_arn: str, task_key: WorkloadKey) -> bool:
         """Stop tracking the ECS task of an earlier dispatch, whose exit must not change the key's state."""
-        if not self._has_newer_dispatch(task_key):
+        if task_arn not in self.active_workers.superseded_arns:
             return False
         self.log.info("Ignoring the exit of %s: a newer dispatch of %s replaced it", task_arn, task_key)
         self.active_workers.pop_by_key(task_key)
         return True
 
-    def _supersede_earlier_submissions(self, key: WorkloadKey) -> None:
+    def _supersede_earlier_dispatch(self, key: WorkloadKey) -> None:
+        self.active_workers.mark_superseded(key)
         # Only a key this executor still runs can have earlier submissions, so a new key needs no scan.
         if key not in self.running:
             return
@@ -828,9 +822,9 @@ class AwsEcsExecutor(BaseExecutor):
                 raise ValueError(f"EcsExecutor doesn't know how to handle workload of type: {type(workload)}")
             command = self._serialize_workload_to_command(workload)
 
-        # A new dispatch replaces the submissions of the key that have not launched an ECS task yet,
-        # and the disruption evidence of its earlier dispatch.
-        self._supersede_earlier_submissions(key)
+        # A new dispatch replaces the earlier dispatch's ECS task, its submissions that have not
+        # launched one yet, and its disruption evidence.
+        self._supersede_earlier_dispatch(key)
         self._confirmed_disruptions.pop(key, None)
         self.pending_workloads.append(
             EcsQueuedTask(

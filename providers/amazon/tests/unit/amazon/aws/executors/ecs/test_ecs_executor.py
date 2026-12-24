@@ -1761,6 +1761,31 @@ class TestSupersededDispatch:
         assert mock_executor.get_event_buffer() == {}
         assert self.key in mock_executor.running
 
+    @mock.patch.object(
+        ecs_executor, "calculate_next_attempt_delay", autospec=True, return_value=dt.timedelta(0)
+    )
+    def test_earlier_dispatch_exit_is_ignored_after_newer_dispatch_fails_to_launch(self, _, mock_executor):
+        mock_executor.max_run_task_attempts = "2"
+        self._dispatch(mock_executor, "first")
+        mock_executor.ecs.run_task.return_value = {"tasks": [self._launched(ARN1)], "failures": []}
+        mock_executor.attempt_workload_runs()
+        self._dispatch(mock_executor, "second")
+        mock_executor.ecs.run_task.return_value = {
+            "tasks": [],
+            "failures": [{"arn": ARN2, "reason": "RESOURCE:MEMORY"}],
+        }
+        mock_executor.attempt_workload_runs()
+        mock_executor.attempt_workload_runs()
+        assert not mock_executor.pending_workloads
+        mock_executor.get_event_buffer()
+        mock_executor.ecs.describe_tasks.return_value = {"tasks": [self._stopped(ARN1)], "failures": []}
+
+        mock_executor.sync_running_workloads()
+
+        assert not mock_executor.pending_workloads
+        assert not mock_executor.active_workers.get_all_arns()
+        assert mock_executor.get_event_buffer() == {}
+
     def test_superseded_run_task_launch_is_stopped(self, concurrent_executor):
         releases = {"first": threading.Event(), "second": threading.Event()}
 

@@ -181,6 +181,7 @@ class EcsTaskCollection:
         self.key_to_failure_counts: dict[WorkloadKey, int] = defaultdict(int)
         self.key_to_task_info: dict[WorkloadKey, EcsTaskInfo] = {}
         self.queued_dttm_by_arn: dict[str, datetime.datetime] = {}
+        self.superseded_arns: set[str] = set()
 
     def add_task(
         self,
@@ -231,9 +232,15 @@ class EcsTaskCollection:
         del self.arn_to_key[arn]
         del self.tasks[arn]
         self.queued_dttm_by_arn.pop(arn, None)
+        self.superseded_arns.discard(arn)
         if task_key in self.key_to_failure_counts:
             del self.key_to_failure_counts[task_key]
         return task
+
+    def mark_superseded(self, task_key: WorkloadKey) -> None:
+        """Mark the ECS task of ``task_key`` as belonging to a dispatch that a newer one replaced."""
+        if task_key in self.key_to_arn:
+            self.superseded_arns.add(self.key_to_arn[task_key])
 
     def get_all_arns(self) -> list[str]:
         """Get all AWS ARNs in collection."""
