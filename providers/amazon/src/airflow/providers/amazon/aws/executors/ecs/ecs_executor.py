@@ -679,6 +679,8 @@ class AwsEcsExecutor(BaseExecutor):
             # failure list so that it is logged to the user and most importantly the task is
             # added back to the pending list to be retried later.
             failure_reasons.append(str(e))
+            # Without a response, ECS may still have started a worker for this submission.
+            ecs_task.queued_dttm = None
         else:
             # We got a response back, check if there were failures. If so, add them to the
             # failures list so that it is logged to the user and most importantly the task

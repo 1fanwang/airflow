@@ -37,7 +37,7 @@ from uuid import UUID, uuid4
 import pytest
 import time_machine
 import yaml
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError
 from inflection import camelize
 from semver import VersionInfo
 
@@ -2877,6 +2877,35 @@ class TestFailureCause:
 
         assert mock_executor.get_event_buffer()[key] == (TaskInstanceState.FAILED, None)
         assert mock_executor.get_task_failure_info(key) == (TaskFailureKind.INFRA, "SpotInterruption")
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
+    )
+    @mock.patch.object(
+        ecs_executor, "calculate_next_attempt_delay", autospec=True, return_value=dt.timedelta(0)
+    )
+    def test_submission_after_lost_run_task_response_cannot_report_dispatch(
+        self, _, mock_executor, task_identity_workloads
+    ):
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+        key = TaskInstanceUuid(workload.ti.id)
+        mock_executor.max_run_task_attempts = "2"
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        mock_executor.ecs.run_task.side_effect = ReadTimeoutError(endpoint_url="https://ecs")
+        mock_executor.attempt_workload_runs()
+        mock_executor.ecs.run_task.side_effect = None
+        self._launch_on_ecs(mock_executor, ARN1)
+        mock_executor.get_event_buffer()
+
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped_task("SpotInterruption", started=True)],
+            "failures": [],
+        }
+        mock_executor.sync_running_workloads()
+
+        assert mock_executor.get_event_buffer()[key] == (TaskInstanceState.FAILED, None)
 
     @pytest.mark.skipif(
         not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
