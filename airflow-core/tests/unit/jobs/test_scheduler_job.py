@@ -4895,7 +4895,9 @@ class TestSchedulerJob:
 
         with (
             conf_vars({("core", "max_infra_retries"): max_infra_retries}),
-            patch.object(dag_bag, "get_dag", autospec=True, side_effect=dag_bag.get_dag) as get_dag,
+            patch.object(
+                dag_bag, "get_dag_for_run", autospec=True, side_effect=dag_bag.get_dag_for_run
+            ) as get_dag_for_run,
             patch.object(BaseExecutor, "queue_workload", autospec=True) as mock_queue_workload,
         ):
             self.job_runner._enqueue_task_instances_with_queued_state(
@@ -4907,7 +4909,28 @@ class TestSchedulerJob:
         for workload in queued.values():
             assert "allow_infra_retries" not in workload.model_dump(mode="json")["ti"]
         # Without a cap no retry can be granted, so the scheduler skips the serialized Dag.
-        assert get_dag.called is (max_infra_retries != "0")
+        assert get_dag_for_run.called is (max_infra_retries != "0")
+
+    @conf_vars({("core", "max_infra_retries"): "1"})
+    def test_enqueue_reads_infra_retry_opt_in_from_the_run_definition(self, dag_maker, session):
+        with dag_maker(dag_id="infra_retry_opt_in_pinned_run", session=session):
+            EmptyOperator(task_id="task", allow_infra_retries=True)
+        self.job_runner = SchedulerJobRunner(job=Job(), executors=[self.null_exec])
+        dr = dag_maker.create_dagrun()
+        dr.bundle_version = "1"
+        ti = dr.get_task_instance("task", session=session)
+        dag_maker.dag.get_task("task").allow_infra_retries = False
+        sync_dag_to_db(dag_maker.dag, bundle_name="dag_maker", session=session)
+        ti.dag_version_id = DagVersion.get_latest_version(dr.dag_id, session=session).id
+        session.flush()
+        assert dr.created_dag_version_id not in (None, ti.dag_version_id)
+
+        with patch.object(BaseExecutor, "queue_workload", autospec=True) as mock_queue_workload:
+            self.job_runner._enqueue_task_instances_with_queued_state(
+                [ti], executor=self.job_runner.executor, session=session
+            )
+
+        assert mock_queue_workload.call_args.args[1].ti.allow_infra_retries is True
 
     def test_select_task_instances_to_queue_sets_external_executor_id(self, dag_maker, session):
         """external_executor_id is written to the DB in the same UPDATE that sets state=QUEUED."""
