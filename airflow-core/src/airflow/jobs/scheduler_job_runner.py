@@ -1762,7 +1762,8 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             )
             allow_infra_retries = False
             if infra_retries_enabled:
-                dag = self.scheduler_dag_bag.get_dag(ti.dag_version_id, session=session)
+                # The run's definition, which the dispatched bundle and the grant check also use.
+                dag = self.scheduler_dag_bag.get_dag_for_run(dag_run=ti.dag_run, session=session)
                 task = dag.task_dict.get(ti.task_id) if dag else None
                 allow_infra_retries = task is not None and task.allow_infra_retries is True
             workload = workloads.ExecuteTask.make(
