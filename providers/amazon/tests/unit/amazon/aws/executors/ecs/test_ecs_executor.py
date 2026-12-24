@@ -1691,13 +1691,13 @@ class TestSupersededDispatch:
         return {"taskArn": arn, "lastStatus": "", "desiredStatus": "", "containers": [{"name": "container"}]}
 
     @staticmethod
-    def _failed(arn: str) -> dict[str, Any]:
+    def _stopped(arn: str, exit_code: int = 1) -> dict[str, Any]:
         return {
             "taskArn": arn,
             "lastStatus": "STOPPED",
             "desiredStatus": "STOPPED",
             "startedAt": 1,
-            "containers": [{"name": "container", "lastStatus": "STOPPED", "exitCode": 1}],
+            "containers": [{"name": "container", "lastStatus": "STOPPED", "exitCode": exit_code}],
         }
 
     def _dispatch(self, executor: AwsEcsExecutor, submission: str) -> None:
@@ -1727,7 +1727,7 @@ class TestSupersededDispatch:
         self._dispatch(mock_executor, "first")
         mock_executor.ecs.run_task.return_value = {"tasks": [self._launched(ARN1)], "failures": []}
         mock_executor.attempt_workload_runs()
-        mock_executor.ecs.describe_tasks.return_value = {"tasks": [self._failed(ARN1)], "failures": []}
+        mock_executor.ecs.describe_tasks.return_value = {"tasks": [self._stopped(ARN1)], "failures": []}
         mock_executor.sync_running_workloads()
         assert [queued.command for queued in mock_executor.pending_workloads] == [["airflow", "first"]]
 
@@ -1735,21 +1735,31 @@ class TestSupersededDispatch:
 
         assert [queued.command for queued in mock_executor.pending_workloads] == [["airflow", "second"]]
 
-    @pytest.mark.parametrize("max_attempts", ["1", "2"])
-    def test_earlier_dispatch_stop_is_ignored_while_newer_dispatch_waits(self, mock_executor, max_attempts):
+    @pytest.mark.parametrize(
+        ("exit_code", "max_attempts"),
+        [(1, "1"), (1, "2"), (0, "1")],
+        ids=["failed-last-attempt", "failed-with-attempts-left", "succeeded"],
+    )
+    def test_earlier_dispatch_exit_is_ignored_while_newer_dispatch_waits(
+        self, mock_executor, exit_code, max_attempts
+    ):
         mock_executor.max_run_task_attempts = max_attempts
         self._dispatch(mock_executor, "first")
         mock_executor.ecs.run_task.return_value = {"tasks": [self._launched(ARN1)], "failures": []}
         mock_executor.attempt_workload_runs()
         mock_executor.get_event_buffer()
         self._dispatch(mock_executor, "second")
-        mock_executor.ecs.describe_tasks.return_value = {"tasks": [self._failed(ARN1)], "failures": []}
+        mock_executor.ecs.describe_tasks.return_value = {
+            "tasks": [self._stopped(ARN1, exit_code)],
+            "failures": [],
+        }
 
         mock_executor.sync_running_workloads()
 
         assert [queued.command for queued in mock_executor.pending_workloads] == [["airflow", "second"]]
         assert not mock_executor.active_workers.get_all_arns()
         assert mock_executor.get_event_buffer() == {}
+        assert self.key in mock_executor.running
 
     def test_superseded_run_task_launch_is_stopped(self, concurrent_executor):
         releases = {"first": threading.Event(), "second": threading.Event()}

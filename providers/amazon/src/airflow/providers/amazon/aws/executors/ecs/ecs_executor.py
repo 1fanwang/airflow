@@ -418,6 +418,8 @@ class AwsEcsExecutor(BaseExecutor):
             self.__log_container_failures(task_arn=task.task_arn)
             self.__handle_failed_workload(task.task_arn, task.stopped_reason, task)
         elif task_state == State.SUCCESS:
+            if self._retire_if_superseded(task.task_arn, task_key):
+                return
             self.log.debug(
                 "Airflow workload %s marked as %s after running on ECS Task (arn) %s",
                 task_key,
@@ -468,9 +470,7 @@ class AwsEcsExecutor(BaseExecutor):
         how many times it has been retried.
         """
         task_key = self.active_workers.arn_to_key[task_arn]
-        if self._has_newer_dispatch(task_key):
-            self.log.info("Ignoring the stop of %s: a newer dispatch of %s replaced it", task_arn, task_key)
-            self.active_workers.pop_by_key(task_key)
+        if self._retire_if_superseded(task_arn, task_key):
             return
         task_info = self.active_workers.info_by_key(task_key)
         task_cmd = task_info.cmd
@@ -524,6 +524,14 @@ class AwsEcsExecutor(BaseExecutor):
             submission.key == key and not submission.superseded
             for submission in self._run_task_futures.values()
         )
+
+    def _retire_if_superseded(self, task_arn: str, task_key: WorkloadKey) -> bool:
+        """Stop tracking the ECS task of an earlier dispatch, whose exit must not change the key's state."""
+        if not self._has_newer_dispatch(task_key):
+            return False
+        self.log.info("Ignoring the exit of %s: a newer dispatch of %s replaced it", task_arn, task_key)
+        self.active_workers.pop_by_key(task_key)
+        return True
 
     def _supersede_earlier_submissions(self, key: WorkloadKey) -> None:
         # Only a key this executor still runs can have earlier submissions, so a new key needs no scan.
