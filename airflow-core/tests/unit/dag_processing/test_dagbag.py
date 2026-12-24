@@ -1295,6 +1295,28 @@ with airflow.DAG(
         }
         assert expected_import_errors == dagbag.import_errors
 
+    def test_task_policy_can_opt_a_mapped_task_in_to_infra_retries(self, tmp_path, monkeypatch):
+        dag_file = tmp_path / "mapped_opt_in.py"
+        dag_file.write_text(
+            "from airflow.sdk import dag, task\n\n"
+            "@dag(schedule=None)\n"
+            "def mapped_opt_in():\n"
+            "    @task\n"
+            "    def double(x):\n"
+            "        return x * 2\n\n"
+            "    double.expand(x=[1, 2])\n\n"
+            "mapped_opt_in()\n"
+        )
+
+        def opt_in(task):
+            task.allow_infra_retries = True
+
+        monkeypatch.setattr("airflow.settings.task_policy", opt_in)
+        dagbag = DagBag(dag_folder=os.fspath(dag_file))
+
+        assert dagbag.import_errors == {}
+        assert dagbag.dags["mapped_opt_in"].get_task("double").allow_infra_retries is True
+
     @patch("airflow.settings.task_policy", cluster_policies.example_task_policy)
     def test_task_cluster_policy_obeyed(self):
         """

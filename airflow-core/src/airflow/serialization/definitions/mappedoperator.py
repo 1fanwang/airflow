@@ -236,6 +236,10 @@ class SerializedMappedOperator(DAGNode):
         return self._get_partial_kwargs_or_operator_default("retries")
 
     @property
+    def allow_infra_retries(self) -> bool:
+        return self.partial_kwargs.get("allow_infra_retries") is True
+
+    @property
     def queue(self) -> str:
         return self._get_partial_kwargs_or_operator_default("queue")
 

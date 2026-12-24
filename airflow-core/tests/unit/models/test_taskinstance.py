@@ -72,6 +72,7 @@ from airflow.models.pool import Pool
 from airflow.models.renderedtifields import RenderedTaskInstanceFields
 from airflow.models.serialized_dag import SerializedDagModel
 from airflow.models.taskinstance import (
+    TaskInfraRetryGrant,
     TaskInstance,
     TaskInstance as TI,
     TaskInstanceNote,
@@ -6193,6 +6194,128 @@ def test_failure_listener_receives_failed_try_before_rotation(
         assert ti.id == original_id
         assert ti.try_number == 1
         assert ti.external_executor_id == "previous-worker"
+
+
+@conf_vars({("core", "max_infra_retries"): "1"})
+def test_failure_kind_is_not_authority_to_spend_an_infra_retry(dag_maker: DagMaker, session: Session) -> None:
+    with dag_maker(session=session) as dag:
+        EmptyOperator(task_id="task", retries=0, allow_infra_retries=True)
+    ti = dag_maker.create_dagrun().get_task_instance("task", session=session)
+    assert ti is not None
+    ti.task = dag.get_task("task")
+    ti.state = State.RUNNING
+    ti.try_number = 1
+    session.flush()
+    result = ti.handle_failure(
+        error="operator pod disrupted", session=session, failure_kind=TaskFailureKind.INFRA
+    )
+    assert (result.id, result.try_number, result.state, result.max_tries) == (ti.id, 1, State.FAILED, 0)
+
+
+def test_infra_retry_grants_isolate_mapped_slots_and_loop_iterations(loop_run, session):
+    dr, _, _, _, tis, iteration = loop_run
+    attempts = [ti for ti in tis if ti.task_id == "body.process" and iteration(ti) in (2, 3)]
+    assert len(attempts) == 4
+    ids = {ti.id for ti in attempts}
+    for ti in session.scalars(
+        select(TaskInstance).where(TaskInstance.id.in_(ids)).with_for_update(of=TaskInstance)
+    ):
+        assert TaskInfraRetryGrant.record_if_available(ti, limit=1, session=session)
+    session.flush()
+    grants = session.scalars(select(TaskInfraRetryGrant)).all()
+    assert {(g.attempt_id, g.region_id, g.region_index, g.grant_number) for g in grants} == {
+        (ti.id, ti.region_id, ti.region_index, 1) for ti in attempts
+    }
+    session.execute(delete(TaskInstance).where(TaskInstance.id.in_(ids)))
+    assert set(session.scalars(select(TaskInfraRetryGrant.attempt_id))) == ids
+    session.execute(delete(DagRun).where(DagRun.id == dr.id))
+    assert session.scalars(select(TaskInfraRetryGrant.attempt_id)).all() == []
+
+
+def test_infra_retry_grant_stays_spent_after_a_clear_reruns_its_loop_pass(loop_run, session):
+    dr, _, loop, root, tis, iteration = loop_run
+    tasks = {task.task_id: task for task in loop.iter_tasks()}
+    spent = [
+        next(ti for ti in tis if ti.task_id == "body.consume" and ti.region_index == 3),
+        next(
+            ti for ti in tis if ti.task_id == "body.process" and iteration(ti) == 3 and ti.region_index == 0
+        ),
+    ]
+    for ti in spent:
+        assert TaskInfraRetryGrant.record_if_available(ti, limit=1, session=session)
+    gate = next(ti for ti in tis if ti.task_id == loop.gate_task_id and ti.region_index == 2)
+    clear_loop_task_instances([gate], downstream=False, session=session)
+    fork = session.scalars(select(DynamicRegion).where(DynamicRegion.forked_from_region_id == root.id)).one()
+    # As the scheduler does when it re-runs pass 3: in the fork, with a new expansion of the mapped task.
+    expansion = DynamicRegion(
+        dag_id=dr.dag_id,
+        run_id=dr.run_id,
+        node_id="body.process",
+        parent_region_id=fork.id,
+        parent_region_index=3,
+    )
+    session.add(expansion)
+    session.flush()
+    rerun = [
+        TaskInstance(
+            task=tasks[task_id],
+            run_id=dr.run_id,
+            dag_version_id=dr.created_dag_version_id,
+            region_id=region_id,
+            region_index=region_index,
+        )
+        for task_id, region_id, region_index in (
+            ("body.consume", fork.id, 3),
+            ("body.process", expansion.id, 0),
+        )
+    ]
+    session.add_all(rerun)
+    session.flush()
+
+    for ti in rerun:
+        assert not TaskInfraRetryGrant.record_if_available(ti, limit=1, session=session)
+        assert TaskInfraRetryGrant.record_if_available(ti, limit=2, session=session)
+    session.flush()
+    assert {
+        (grant.attempt_id, grant.grant_number) for grant in session.scalars(select(TaskInfraRetryGrant))
+    } == {
+        *((ti.id, 1) for ti in spent),
+        *((ti.id, 2) for ti in rerun),
+    }
+
+
+def test_infra_retry_grant_stays_spent_after_a_whole_task_clear_moves_a_legacy_mapped_slot(
+    dag_maker, session
+):
+    with dag_maker(session=session) as dag:
+        PythonOperator.partial(task_id="mapped", python_callable=list).expand(op_kwargs=[{}, {}])
+    dr = dag_maker.create_dagrun()
+    task = dag.get_task("mapped")
+    # A slot expanded before dynamic regions existed is stored in the sentinel region.
+    session.execute(delete(TaskInstance).where(TaskInstance.dag_id == dr.dag_id))
+    session.execute(delete(DynamicRegion).where(DynamicRegion.dag_id == dr.dag_id))
+    legacy = TaskInstance(
+        task=task, dag_version_id=dr.created_dag_version_id, run_id=dr.run_id, region_index=0
+    )
+    session.add(legacy)
+    session.flush()
+    assert TaskInfraRetryGrant.record_if_available(legacy, limit=1, session=session)
+
+    clear_task_instances([legacy], session, whole_task_keys={(dr.dag_id, dr.run_id, "mapped")})
+    region = session.scalars(select(DynamicRegion).where(DynamicRegion.dag_id == dr.dag_id)).one()
+    # As the scheduler does when it expands the task again, now in the new region.
+    replacement = TaskInstance(
+        task=task,
+        dag_version_id=dr.created_dag_version_id,
+        run_id=dr.run_id,
+        region_id=region.id,
+        region_index=0,
+    )
+    session.add(replacement)
+    session.flush()
+
+    assert not TaskInfraRetryGrant.record_if_available(replacement, limit=1, session=session)
+    assert TaskInfraRetryGrant.record_if_available(replacement, limit=2, session=session)
 
 
 def test_archive_decides_from_the_state_committed_after_the_lock(completed_loop, session):

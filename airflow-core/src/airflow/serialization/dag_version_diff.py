@@ -206,6 +206,7 @@ _DIFF_V1_PUBLIC_TASK_FIELDS = frozenset(
         "_operator_name",
         "_task_display_name",
         "_task_module",
+        "allow_infra_retries",
         "allow_nested_operators",
         "depends_on_past",
         "do_xcom_push",

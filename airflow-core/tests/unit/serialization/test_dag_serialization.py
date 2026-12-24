@@ -1639,6 +1639,7 @@ class TestStringifiedDAGs:
             "_post_execute_hook": None,
             "_pre_execute_hook": None,
             "_task_display_name": None,
+            "allow_infra_retries": False,
             "allow_nested_operators": True,
             "depends_on_past": False,
             "do_xcom_push": True,
@@ -3657,6 +3658,28 @@ def test_python_callable_name_uses_qualname_exclude_module():
     op3 = PythonOperator(task_id="task3", python_callable=partial_func)
     serialized3 = OperatorSerialization.serialize_operator(op3)
     assert serialized3["python_callable_name"] == "empty_function"
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize(
+    ("default_args", "task_args", "expected"),
+    [
+        ({}, {}, False),
+        ({}, {"allow_infra_retries": True}, True),
+        ({"allow_infra_retries": True}, {}, True),
+        ({"allow_infra_retries": True}, {"allow_infra_retries": False}, False),
+    ],
+)
+def test_infra_retry_requires_author_opt_in(mapped, default_args, task_args, expected):
+    with DAG("opt_in", schedule=None, default_args=default_args) as dag:
+        if mapped:
+            BashOperator.partial(task_id="work", **task_args).expand(bash_command=["true"])
+        else:
+            BashOperator(task_id="work", bash_command="true", **task_args)
+
+    encoded = DagSerialization.to_dict(dag)
+    encoded.setdefault("client_defaults", {}).setdefault("tasks", {})["allow_infra_retries"] = True
+    assert DagSerialization.from_dict(encoded).get_task("work").allow_infra_retries is expected
 
 
 def test_stub_task_args_round_trip():

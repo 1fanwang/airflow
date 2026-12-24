@@ -244,6 +244,7 @@ class _PartialDescriptor:
 
 
 OPERATOR_DEFAULTS: dict[str, Any] = {
+    "allow_infra_retries": False,
     "allow_nested_operators": True,
     "depends_on_past": False,
     "email_on_failure": DEFAULT_EMAIL_ON_FAILURE,
@@ -312,6 +313,7 @@ if TYPE_CHECKING:
         wait_for_past_depends_before_skipping: bool = ...,
         wait_for_downstream: bool = ...,
         retries: int | None = ...,
+        allow_infra_retries: bool = ...,
         queue: str = ...,
         pool: str = ...,
         pool_slots: int = ...,
@@ -629,6 +631,7 @@ BASEOPERATOR_ARGS_EXPECTED_TYPES = {
     "email_on_retry": bool,
     "email_on_failure": bool,
     "retries": int,
+    "allow_infra_retries": bool,
     "retry_exponential_backoff": (int, float),
     "depends_on_past": bool,
     "ignore_first_depends_on_past": bool,
@@ -705,6 +708,9 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
         a task failed (deprecated)
     :param retries: the number of retries that should be performed before
         failing the task
+    :param allow_infra_retries: allow the scheduler to replace a worker lost to a confirmed
+        infrastructure disruption, subject to the deployment's ``max_infra_retries`` limit.
+        Independent of ``retries``; defaults to False.
     :param retry_delay: delay between retries, can be set as ``timedelta`` or
         ``float`` seconds, which will be converted into ``timedelta``,
         the default is ``timedelta(seconds=300)``.
@@ -895,6 +901,7 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
     email_on_retry: bool = DEFAULT_EMAIL_ON_RETRY
     email_on_failure: bool = DEFAULT_EMAIL_ON_FAILURE
     retries: int | None = DEFAULT_RETRIES
+    allow_infra_retries: bool = False
     retry_delay: timedelta = DEFAULT_RETRY_DELAY
     retry_exponential_backoff: float = 0
     max_retry_delay: timedelta | float | None = None
@@ -1061,6 +1068,7 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
         email_on_retry: bool = DEFAULT_EMAIL_ON_RETRY,
         email_on_failure: bool = DEFAULT_EMAIL_ON_FAILURE,
         retries: int | None = DEFAULT_RETRIES,
+        allow_infra_retries: bool = False,
         retry_delay: timedelta | float = DEFAULT_RETRY_DELAY,
         retry_exponential_backoff: float = 0,
         max_retry_delay: timedelta | float | None = None,
@@ -1205,6 +1213,7 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
         self.ignore_first_depends_on_past: bool = ignore_first_depends_on_past
         self.wait_for_past_depends_before_skipping: bool = wait_for_past_depends_before_skipping
         self.wait_for_downstream: bool = wait_for_downstream
+        self.allow_infra_retries = allow_infra_retries
         if wait_for_downstream:
             self.depends_on_past = True
 
