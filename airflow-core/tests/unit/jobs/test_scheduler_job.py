@@ -13142,6 +13142,50 @@ class TestSchedulerJob:
         ]
 
     @conf_vars({("core", "max_infra_retries"): "1"})
+    def test_infra_retry_replacement_still_gets_the_ordinary_retry(self, dag_maker, session):
+        with dag_maker(dag_id="infra_retry_then_ordinary_failure"):
+            EmptyOperator(task_id="task", retries=1, allow_infra_retries=True)
+        dag_run = dag_maker.create_dagrun(state=DagRunState.RUNNING)
+        first = dag_run.get_task_instance(task_id="task", session=session)
+        assert first is not None
+        first.try_number = 1
+        session.commit()
+        executor = MockExecutor(do_update=False)
+        runner = SchedulerJobRunner(Job(), executors=[executor])
+
+        def fail_running_try(*, confirmed_loss: bool) -> TaskInstance:
+            ti = dag_run.get_task_instance(task_id="task", session=session)
+            assert ti is not None
+            ti.state = TaskInstanceState.RUNNING
+            ti.queued_dttm = ti.start_date = ti.last_heartbeat_at = timezone.utcnow()
+            session.commit()
+            key = TaskInstanceUuid(ti.id)
+            if confirmed_loss:
+                executor.fail_for_worker_disruption(key, queued_dttm=ti.queued_dttm, reason="Preempted")
+            else:
+                executor.fail(key)
+            runner._process_executor_events(executor=executor, session=session)
+            current = dag_run.get_task_instance(task_id="task", session=session)
+            assert current is not None
+            return current
+
+        replacement = fail_running_try(confirmed_loss=True)
+        assert (replacement.state, replacement.try_number, replacement.max_tries) == (
+            TaskInstanceState.UP_FOR_RETRY,
+            2,
+            2,
+        )
+        ordinary_retry = fail_running_try(confirmed_loss=False)
+        assert (ordinary_retry.state, ordinary_retry.try_number, ordinary_retry.max_tries) == (
+            TaskInstanceState.UP_FOR_RETRY,
+            3,
+            2,
+        )
+        last = fail_running_try(confirmed_loss=False)
+        assert (last.state, last.try_number, last.max_tries) == (TaskInstanceState.FAILED, 3, 2)
+        assert session.scalar(select(func.count()).select_from(TaskInfraRetryGrant)) == 1
+
+    @conf_vars({("core", "max_infra_retries"): "1"})
     def test_executor_failure_rereads_a_row_released_by_an_earlier_commit(
         self, dag_maker: DagMaker, session: Session
     ) -> None:
