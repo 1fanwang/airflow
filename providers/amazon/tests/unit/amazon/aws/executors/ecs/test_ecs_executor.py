@@ -28,6 +28,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, wait
 from enum import StrEnum
 from functools import partial
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 from unittest.mock import MagicMock, patch
@@ -2948,6 +2949,48 @@ class TestFailureCause:
         monkeypatch.delattr(BaseExecutor, "is_verified_worker_disruption", raising=False)
         assert not ecs_executor._core_binds_execution_recovery()
 
+    @staticmethod
+    def _stub_verifying_core(monkeypatch: pytest.MonkeyPatch, report: Callable[..., None]) -> None:
+        monkeypatch.setattr(BaseExecutor, "fail_for_worker_disruption", report, raising=False)
+        monkeypatch.setattr(
+            BaseExecutor, "is_verified_worker_disruption", lambda self, info: False, raising=False
+        )
+        monkeypatch.setattr(BaseExecutor, "supports_task_execution_recovery", False, raising=False)
+
+    @staticmethod
+    def _verifying_report(key: TaskInstanceUuid, queued_dttm: dt.datetime, worker_id: str) -> SimpleNamespace:
+        # The disruption a verifying core passes to is_verified_worker_disruption.
+        return SimpleNamespace(attempt=key, queued_dttm=queued_dttm, worker_id=worker_id)
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "get_task_failure_info"), reason="Requires the task failure cause contract"
+    )
+    @pytest.mark.parametrize("takes_worker", [True, False])
+    def test_disruption_report_passes_worker_only_to_core_that_binds_it(
+        self, mock_executor, task_identity_workloads, monkeypatch, takes_worker
+    ):
+        reports: list[dict[str, Any]] = []
+
+        def report(self, key, *, queued_dttm, reason, worker_id=None):
+            reports.append({"key": key, "queued_dttm": queued_dttm, "reason": reason, "worker_id": worker_id})
+
+        def report_without_worker(self, key, *, queued_dttm, reason):
+            reports.append({"key": key, "queued_dttm": queued_dttm, "reason": reason})
+
+        self._stub_verifying_core(monkeypatch, report if takes_worker else report_without_worker)
+        assert ecs_executor._core_binds_execution_recovery() is takes_worker
+        workload = task_identity_workloads[0]
+        workload.ti.queued_dttm = self.queued_dttm
+
+        self._fail_on_ecs(mock_executor, workload, self._stopped_task("SpotInterruption", started=True))
+
+        expected = {
+            "key": TaskInstanceUuid(workload.ti.id),
+            "queued_dttm": self.queued_dttm,
+            "reason": "SpotInterruption",
+        }
+        assert reports == [{**expected, "worker_id": ARN1} if takes_worker else expected]
+
     @pytest.mark.skipif(
         not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
     )
@@ -2971,7 +3014,7 @@ class TestFailureCause:
         )
 
     @pytest.mark.skipif(
-        not hasattr(BaseExecutor, "is_verified_worker_disruption"), reason="Requires disruption verification"
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
     )
     def test_disruption_is_verified_only_against_retained_dispatch(
         self, mock_executor, task_identity_workloads
@@ -2983,7 +3026,8 @@ class TestFailureCause:
         mock_executor._process_workloads([workload])
         self._launch_on_ecs(mock_executor, ARN1)
         mock_executor.get_event_buffer()
-        assert not mock_executor.is_verified_worker_disruption(WorkerDisruption(key, self.queued_dttm, ARN1))
+        reported = self._verifying_report(key, self.queued_dttm, ARN1)
+        assert not mock_executor.is_verified_worker_disruption(reported)
 
         mock_executor.max_run_task_attempts = "1"
         mock_executor.ecs.describe_tasks.return_value = {
@@ -2992,23 +3036,25 @@ class TestFailureCause:
         }
         mock_executor.sync_running_workloads()
 
-        _, marker = mock_executor.get_event_buffer()[key]
-        assert mock_executor.is_verified_worker_disruption(marker)
+        mock_executor.get_event_buffer()
+        assert mock_executor.is_verified_worker_disruption(reported)
         stale = self.queued_dttm - dt.timedelta(minutes=1)
-        assert not mock_executor.is_verified_worker_disruption(WorkerDisruption(key, stale, marker.worker_id))
-        assert not mock_executor.is_verified_worker_disruption(WorkerDisruption(key, self.queued_dttm, ARN2))
+        assert not mock_executor.is_verified_worker_disruption(self._verifying_report(key, stale, ARN1))
         assert not mock_executor.is_verified_worker_disruption(
-            WorkerDisruption(TaskInstanceUuid(uuid4()), self.queued_dttm, marker.worker_id)
+            self._verifying_report(key, self.queued_dttm, ARN2)
+        )
+        assert not mock_executor.is_verified_worker_disruption(
+            self._verifying_report(TaskInstanceUuid(uuid4()), self.queued_dttm, ARN1)
         )
 
         workload.ti.queued_dttm = self.queued_dttm + dt.timedelta(minutes=1)
         mock_executor.queue_workload(workload, session=None)
         mock_executor._process_workloads([workload])
         self._launch_on_ecs(mock_executor, ARN2)
-        assert not mock_executor.is_verified_worker_disruption(marker)
+        assert not mock_executor.is_verified_worker_disruption(reported)
 
     @pytest.mark.skipif(
-        not hasattr(BaseExecutor, "is_verified_worker_disruption"), reason="Requires disruption verification"
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
     )
     @pytest.mark.parametrize("stop_code", ["TerminationNotice", "FutureStopCode"])
     def test_unconfirmed_stop_retains_no_verification(
@@ -3027,7 +3073,9 @@ class TestFailureCause:
         }
         mock_executor.sync_running_workloads()
 
-        assert not mock_executor.is_verified_worker_disruption(WorkerDisruption(key, self.queued_dttm, ARN1))
+        assert not mock_executor.is_verified_worker_disruption(
+            self._verifying_report(key, self.queued_dttm, ARN1)
+        )
 
     @pytest.mark.parametrize("stop_code", ["SpotInterruption", "FutureStopCode", None])
     def test_core_without_cause_contract_gets_plain_fail(
