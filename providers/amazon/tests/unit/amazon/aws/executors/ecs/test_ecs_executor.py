@@ -2885,8 +2885,13 @@ class TestFailureCause:
     @mock.patch.object(
         ecs_executor, "calculate_next_attempt_delay", autospec=True, return_value=dt.timedelta(0)
     )
-    def test_ecs_reattempt_preserves_dispatch_and_ignores_retired_arn(
-        self, _, mock_executor, task_identity_workloads
+    @pytest.mark.parametrize(
+        ("first_stop", "started"),
+        [("SpotInterruption", False), ("SpotInterruption", True), ("EssentialContainerExited", True)],
+        ids=["stopped-before-start", "spot-after-start", "exited-after-start"],
+    )
+    def test_ecs_reattempt_after_launched_task_cannot_report_dispatch(
+        self, _, mock_executor, task_identity_workloads, first_stop, started
     ):
         workload = task_identity_workloads[0]
         workload.ti.queued_dttm = self.queued_dttm
@@ -2894,58 +2899,20 @@ class TestFailureCause:
         mock_executor.max_run_task_attempts = "2"
         mock_executor.queue_workload(workload, session=None)
         mock_executor._process_workloads([workload])
-        workload.ti.queued_dttm += dt.timedelta(minutes=1)
         self._launch_on_ecs(mock_executor, ARN1)
-        mock_executor.get_event_buffer()
-        before_start = self._stopped_task("SpotInterruption", started=False)
-        mock_executor.ecs.describe_tasks.return_value = {"tasks": [before_start], "failures": []}
+        first = self._stopped_task(first_stop, started=started)
+        mock_executor.ecs.describe_tasks.return_value = {"tasks": [first], "failures": []}
         mock_executor.sync_running_workloads()
-        assert mock_executor.get_event_buffer() == {}
         self._launch_on_ecs(mock_executor, ARN2)
-        assert mock_executor.get_event_buffer()[key] == (TaskInstanceState.RUNNING, ARN2)
+        mock_executor.get_event_buffer()
 
         mock_executor.ecs.describe_tasks.return_value = {
-            "tasks": [before_start],
+            "tasks": [first],
             "failures": [{"reason": "MISSING"}],
         }
         mock_executor.sync_running_workloads()
         assert mock_executor.get_event_buffer() == {}
         assert mock_executor.active_workers.get_all_arns() == [ARN2]
-
-        mock_executor.ecs.describe_tasks.return_value = {
-            "tasks": [{**self._stopped_task("SpotInterruption", started=True), "taskArn": ARN2}],
-            "failures": [],
-        }
-        mock_executor.sync_running_workloads()
-        assert mock_executor.get_event_buffer()[key] == (
-            TaskInstanceState.FAILED,
-            self._disruption(key, self.queued_dttm, ARN2),
-        )
-
-    @pytest.mark.skipif(
-        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
-    )
-    @mock.patch.object(
-        ecs_executor, "calculate_next_attempt_delay", autospec=True, return_value=dt.timedelta(0)
-    )
-    @pytest.mark.parametrize("first_stop", ["SpotInterruption", "EssentialContainerExited"])
-    def test_ecs_reattempt_after_started_worker_cannot_report_dispatch(
-        self, _, mock_executor, task_identity_workloads, first_stop
-    ):
-        workload = task_identity_workloads[0]
-        workload.ti.queued_dttm = self.queued_dttm
-        key = TaskInstanceUuid(workload.ti.id)
-        mock_executor.max_run_task_attempts = "2"
-        mock_executor.queue_workload(workload, session=None)
-        mock_executor._process_workloads([workload])
-        self._launch_on_ecs(mock_executor, ARN1)
-        mock_executor.ecs.describe_tasks.return_value = {
-            "tasks": [self._stopped_task(first_stop, started=True)],
-            "failures": [],
-        }
-        mock_executor.sync_running_workloads()
-        self._launch_on_ecs(mock_executor, ARN2)
-        mock_executor.get_event_buffer()
 
         mock_executor.ecs.describe_tasks.return_value = {
             "tasks": [{**self._stopped_task("SpotInterruption", started=True), "taskArn": ARN2}],

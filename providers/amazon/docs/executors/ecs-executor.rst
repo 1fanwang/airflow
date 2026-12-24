@@ -141,8 +141,9 @@ failed exit from the configured worker container. A replacement try requires the
 A Spot capacity shortage before startup, a failed sidecar alone, or a callback cannot qualify.
 Adopted tasks, multi-task submissions, RunTask calls that returned no response or a server error, and
 caller-supplied ``clientToken`` values do not prove which dispatch started the worker. ECS still uses
-``max_run_task_attempts`` first, and an ECS reattempt carries the dispatch only when the previous ECS
-task never started. A Spot stop of a started task is judged from its ``STOPPED`` description.
+``max_run_task_attempts`` first, but a retry keeps the dispatch only after a RunTask call that created
+no ECS task, so only the one ECS task launched for a dispatch can report its disruption. A Spot stop of
+a started task is judged from its ``STOPPED`` description.
 
 On cores that ask the executor to verify a disruption (``is_verified_worker_disruption``), the executor accepts it
 only when the attempt key, the queue timestamp and the task ARN match the evidence it retained at the confirmed
