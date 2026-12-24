@@ -1738,6 +1738,8 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             task_instances = [ti for ti in task_instances if (ti.dag_id, ti.run_id) not in deleted_runs]
         # actually enqueue them
         num_enqueued = 0
+        # Executors need a task's opt-in only when the scheduler can grant it an infrastructure retry.
+        infra_retries_enabled = conf.getint("core", "max_infra_retries") > 0
         for ti in task_instances:
             if ti.dag_run.state in State.finished_dr_states:
                 ti.set_state(None, session=session)
@@ -1758,14 +1760,17 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 self.job.id,
                 executor,
             )
-            dag = self.scheduler_dag_bag.get_dag(ti.dag_version_id, session=session)
-            task = dag.task_dict.get(ti.task_id) if dag else None
+            allow_infra_retries = False
+            if infra_retries_enabled:
+                dag = self.scheduler_dag_bag.get_dag(ti.dag_version_id, session=session)
+                task = dag.task_dict.get(ti.task_id) if dag else None
+                allow_infra_retries = task is not None and task.allow_infra_retries is True
             workload = workloads.ExecuteTask.make(
                 ti,
                 generator=executor.jwt_generator,
                 sentry_integration=_get_sentry_integration(executor),
                 log_context=log_contexts[ti.id],
-                allow_infra_retries=task is not None and task.allow_infra_retries is True,
+                allow_infra_retries=allow_infra_retries,
             )
             executor.queue_workload(workload, session=session)
             num_enqueued += 1
