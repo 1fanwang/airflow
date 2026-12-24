@@ -1215,10 +1215,12 @@ class TaskInfraRetryGrant(Base):
         if region is None:
             spent = spent.where(cls.region_id == ti.region_id)
         else:
-            # A clear that re-runs a loop pass gives its task instances new regions at the same path.
-            spent = spent.join(DynamicRegion, DynamicRegion.id == cls.region_id).where(
-                DynamicRegion.path == region.path
-            )
+            # A clear that re-runs a loop pass gives its task instances new regions at the same path, and a
+            # whole-task clear moves a mapped slot from before regions into a new top-level region.
+            same_slot = DynamicRegion.path == region.path
+            if region.parent_region_id is None:
+                same_slot = or_(same_slot, cls.region_id == SENTINEL_REGION_ID)
+            spent = spent.outerjoin(DynamicRegion, DynamicRegion.id == cls.region_id).where(same_slot)
         used = session.scalars(spent).one()
         if used >= limit:
             return False

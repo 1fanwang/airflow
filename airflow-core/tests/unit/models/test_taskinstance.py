@@ -6284,6 +6284,40 @@ def test_infra_retry_grant_stays_spent_after_a_clear_reruns_its_loop_pass(loop_r
     }
 
 
+def test_infra_retry_grant_stays_spent_after_a_whole_task_clear_moves_a_legacy_mapped_slot(
+    dag_maker, session
+):
+    with dag_maker(session=session) as dag:
+        PythonOperator.partial(task_id="mapped", python_callable=list).expand(op_kwargs=[{}, {}])
+    dr = dag_maker.create_dagrun()
+    task = dag.get_task("mapped")
+    # A slot expanded before dynamic regions existed is stored in the sentinel region.
+    session.execute(delete(TaskInstance).where(TaskInstance.dag_id == dr.dag_id))
+    session.execute(delete(DynamicRegion).where(DynamicRegion.dag_id == dr.dag_id))
+    legacy = TaskInstance(
+        task=task, dag_version_id=dr.created_dag_version_id, run_id=dr.run_id, region_index=0
+    )
+    session.add(legacy)
+    session.flush()
+    assert TaskInfraRetryGrant.record_if_available(legacy, limit=1, session=session)
+
+    clear_task_instances([legacy], session, whole_task_keys={(dr.dag_id, dr.run_id, "mapped")})
+    region = session.scalars(select(DynamicRegion).where(DynamicRegion.dag_id == dr.dag_id)).one()
+    # As the scheduler does when it expands the task again, now in the new region.
+    replacement = TaskInstance(
+        task=task,
+        dag_version_id=dr.created_dag_version_id,
+        run_id=dr.run_id,
+        region_id=region.id,
+        region_index=0,
+    )
+    session.add(replacement)
+    session.flush()
+
+    assert not TaskInfraRetryGrant.record_if_available(replacement, limit=1, session=session)
+    assert TaskInfraRetryGrant.record_if_available(replacement, limit=2, session=session)
+
+
 def test_archive_decides_from_the_state_committed_after_the_lock(completed_loop, session):
     dr, loop, _ = completed_loop
     stale = next(
