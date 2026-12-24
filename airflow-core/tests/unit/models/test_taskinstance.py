@@ -6232,6 +6232,58 @@ def test_infra_retry_grants_isolate_mapped_slots_and_loop_iterations(loop_run, s
     assert session.scalars(select(TaskInfraRetryGrant.attempt_id)).all() == []
 
 
+def test_infra_retry_grant_stays_spent_after_a_clear_reruns_its_loop_pass(loop_run, session):
+    dr, _, loop, root, tis, iteration = loop_run
+    tasks = {task.task_id: task for task in loop.iter_tasks()}
+    spent = [
+        next(ti for ti in tis if ti.task_id == "body.consume" and ti.region_index == 3),
+        next(
+            ti for ti in tis if ti.task_id == "body.process" and iteration(ti) == 3 and ti.region_index == 0
+        ),
+    ]
+    for ti in spent:
+        assert TaskInfraRetryGrant.record_if_available(ti, limit=1, session=session)
+    gate = next(ti for ti in tis if ti.task_id == loop.gate_task_id and ti.region_index == 2)
+    clear_loop_task_instances([gate], downstream=False, session=session)
+    fork = session.scalars(select(DynamicRegion).where(DynamicRegion.forked_from_region_id == root.id)).one()
+    # As the scheduler does when it re-runs pass 3: in the fork, with a new expansion of the mapped task.
+    expansion = DynamicRegion(
+        dag_id=dr.dag_id,
+        run_id=dr.run_id,
+        node_id="body.process",
+        parent_region_id=fork.id,
+        parent_region_index=3,
+    )
+    session.add(expansion)
+    session.flush()
+    rerun = [
+        TaskInstance(
+            task=tasks[task_id],
+            run_id=dr.run_id,
+            dag_version_id=dr.created_dag_version_id,
+            region_id=region_id,
+            region_index=region_index,
+        )
+        for task_id, region_id, region_index in (
+            ("body.consume", fork.id, 3),
+            ("body.process", expansion.id, 0),
+        )
+    ]
+    session.add_all(rerun)
+    session.flush()
+
+    for ti in rerun:
+        assert not TaskInfraRetryGrant.record_if_available(ti, limit=1, session=session)
+        assert TaskInfraRetryGrant.record_if_available(ti, limit=2, session=session)
+    session.flush()
+    assert {
+        (grant.attempt_id, grant.grant_number) for grant in session.scalars(select(TaskInfraRetryGrant))
+    } == {
+        *((ti.id, 1) for ti in spent),
+        *((ti.id, 2) for ti in rerun),
+    }
+
+
 def test_archive_decides_from_the_state_committed_after_the_lock(completed_loop, session):
     dr, loop, _ = completed_loop
     stale = next(

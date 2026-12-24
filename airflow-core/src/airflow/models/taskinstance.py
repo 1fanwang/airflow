@@ -1202,7 +1202,24 @@ class TaskInfraRetryGrant(Base):
         scope = dict(
             dag_run_id=ti.dag_run.id, task_id=ti.task_id, region_id=ti.region_id, region_index=ti.region_index
         )
-        used = session.scalars(select(func.count()).select_from(cls).filter_by(**scope)).one()
+        spent = (
+            select(func.count())
+            .select_from(cls)
+            .where(
+                cls.dag_run_id == ti.dag_run.id,
+                cls.task_id == ti.task_id,
+                cls.region_index == ti.region_index,
+            )
+        )
+        region = session.get(DynamicRegion, ti.region_id)
+        if region is None:
+            spent = spent.where(cls.region_id == ti.region_id)
+        else:
+            # A clear that re-runs a loop pass gives its task instances new regions at the same path.
+            spent = spent.join(DynamicRegion, DynamicRegion.id == cls.region_id).where(
+                DynamicRegion.path == region.path
+            )
+        used = session.scalars(spent).one()
         if used >= limit:
             return False
         session.add(cls(attempt_id=ti.id, grant_number=used + 1, **scope))
