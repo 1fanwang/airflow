@@ -505,6 +505,10 @@ class MappedOperator(AbstractOperator):
     def allow_infra_retries(self) -> bool:
         return self.partial_kwargs.get("allow_infra_retries") is True
 
+    @allow_infra_retries.setter
+    def allow_infra_retries(self, value: bool) -> None:
+        self.partial_kwargs["allow_infra_retries"] = value
+
     @property
     def queue(self) -> str:
         return self.partial_kwargs.get("queue", DEFAULT_QUEUE)
