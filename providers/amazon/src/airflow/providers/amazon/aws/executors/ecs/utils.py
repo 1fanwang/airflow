@@ -77,6 +77,7 @@ class EcsQueuedTask:
     next_attempt_time: datetime.datetime
     throttled_attempts: int = 0
     queued_dttm: datetime.datetime | None = None
+    allow_infra_retries: bool = False
     superseded: bool = False
 
 
@@ -181,6 +182,8 @@ class EcsTaskCollection:
         self.key_to_failure_counts: dict[WorkloadKey, int] = defaultdict(int)
         self.key_to_task_info: dict[WorkloadKey, EcsTaskInfo] = {}
         self.queued_dttm_by_arn: dict[str, datetime.datetime] = {}
+        # ARNs whose dispatch, bound by its queue timestamp, opted in to infrastructure retries.
+        self.opted_in_arns: set[str] = set()
         self.superseded_arns: set[str] = set()
 
     def add_task(
@@ -193,6 +196,7 @@ class EcsTaskCollection:
         attempt_number: int,
         *,
         queued_dttm: datetime.datetime | None = None,
+        allow_infra_retries: bool = False,
     ):
         """Add a task to the collection."""
         arn = task.task_arn
@@ -209,6 +213,8 @@ class EcsTaskCollection:
         self.key_to_failure_counts[airflow_task_key] = attempt_number
         if queued_dttm is not None:
             self.queued_dttm_by_arn[arn] = queued_dttm
+            if allow_infra_retries:
+                self.opted_in_arns.add(arn)
 
     def update_task(self, task: EcsExecutorTask):
         """Update the state of the given task based on task ARN."""
@@ -232,6 +238,7 @@ class EcsTaskCollection:
         del self.arn_to_key[arn]
         del self.tasks[arn]
         self.queued_dttm_by_arn.pop(arn, None)
+        self.opted_in_arns.discard(arn)
         self.superseded_arns.discard(arn)
         if task_key in self.key_to_failure_counts:
             del self.key_to_failure_counts[task_key]

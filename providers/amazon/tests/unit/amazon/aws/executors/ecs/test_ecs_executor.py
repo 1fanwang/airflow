@@ -2930,6 +2930,63 @@ class TestFailureCause:
         ecs_executor, "calculate_next_attempt_delay", autospec=True, return_value=dt.timedelta(0)
     )
     @pytest.mark.parametrize(
+        "case",
+        [
+            "opted-in",
+            "not-opted-in",
+            "opt-in-absent",
+            "missing-dispatch",
+            "before-start",
+            "other-stop-code",
+            "only-sidecar-failed",
+            "old-core",
+        ],
+    )
+    def test_only_opted_in_confirmed_disruption_skips_ecs_relaunch(
+        self, _, mock_executor, task_identity_workloads, monkeypatch, case
+    ):
+        workload = task_identity_workloads[0]
+        if case != "missing-dispatch":
+            workload.ti.queued_dttm = self.queued_dttm
+        if case == "opt-in-absent":
+            # A core without the field builds the workload without it.
+            workload.ti.__dict__.pop("allow_infra_retries", None)
+        elif case != "not-opted-in":
+            workload.ti.allow_infra_retries = True
+        if case == "old-core":
+            monkeypatch.delattr(BaseExecutor, "fail_for_worker_disruption")
+        key = TaskInstanceUuid(workload.ti.id)
+        mock_executor.max_run_task_attempts = "3"
+        mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads([workload])
+        self._launch_on_ecs(mock_executor, ARN1)
+        mock_executor.get_event_buffer()
+        stop_code = "EssentialContainerExited" if case == "other-stop-code" else "SpotInterruption"
+        stopped = self._stopped_task(stop_code, started=case != "before-start")
+        if case == "only-sidecar-failed":
+            stopped["containers"][0]["exitCode"] = 0
+            stopped["containers"].append({"name": "sidecar", "exitCode": 137})
+        mock_executor.ecs.describe_tasks.return_value = {"tasks": [stopped], "failures": []}
+
+        mock_executor.sync_running_workloads()
+
+        assert not mock_executor.active_workers.get_all_arns()
+        if case == "opted-in":
+            assert mock_executor.get_event_buffer() == {
+                key: (TaskInstanceState.FAILED, self._disruption(key, self.queued_dttm, ARN1))
+            }
+            assert not mock_executor.pending_workloads
+        else:
+            assert mock_executor.get_event_buffer() == {}
+            assert [queued.attempt_number for queued in mock_executor.pending_workloads] == [2]
+
+    @pytest.mark.skipif(
+        not hasattr(BaseExecutor, "fail_for_worker_disruption"), reason="Requires dispatch reports"
+    )
+    @mock.patch.object(
+        ecs_executor, "calculate_next_attempt_delay", autospec=True, return_value=dt.timedelta(0)
+    )
+    @pytest.mark.parametrize(
         ("run_task_result", "keeps_dispatch"),
         [
             pytest.param(
