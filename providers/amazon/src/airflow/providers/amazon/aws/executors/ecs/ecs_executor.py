@@ -35,7 +35,7 @@ from functools import partial
 from typing import TYPE_CHECKING, TypeAlias
 
 from botocore.config import Config
-from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
 
 from airflow.exceptions import AirflowProviderDeprecationWarning
 from airflow.executors.base_executor import BaseExecutor
@@ -526,6 +526,9 @@ class AwsEcsExecutor(BaseExecutor):
         )
 
     def _supersede_earlier_submissions(self, key: WorkloadKey) -> None:
+        # Only a key this executor still runs can have earlier submissions, so a new key needs no scan.
+        if key not in self.running:
+            return
         if any(queued.key == key for queued in self.pending_workloads):
             self.pending_workloads = deque(queued for queued in self.pending_workloads if queued.key != key)
         for submission in self._run_task_futures.values():
@@ -535,18 +538,31 @@ class AwsEcsExecutor(BaseExecutor):
     def _stop_superseded_launch(self, ecs_task: EcsQueuedTask, get_response: Callable[[], dict]) -> None:
         # A newer dispatch of the key replaced this submission while its RunTask call was in flight.
         try:
-            launched = get_response()["tasks"]
+            launched = [task.task_arn for task in get_response()["tasks"]]
         except Exception:
             self.log.info(
                 "Dropped the RunTask call of a superseded submission of %s", ecs_task.key, exc_info=True
             )
             return
-        for task in launched:
-            self.ecs.stop_task(
-                cluster=self.cluster,
-                task=task.task_arn,
-                reason="Superseded by a newer dispatch of the same Airflow workload",
+        if "clientToken" in self.run_task_kwargs or "clientToken" in ecs_task.executor_config:
+            # An idempotency token can return the ECS task of the current dispatch, which must keep running.
+            self.log.warning(
+                "Left %s running: its clientToken may share it with the current dispatch of %s",
+                launched,
+                ecs_task.key,
             )
+            return
+        for arn in launched:
+            try:
+                self.ecs.stop_task(
+                    cluster=self.cluster,
+                    task=arn,
+                    reason="Superseded by a newer dispatch of the same Airflow workload",
+                )
+            except (BotoCoreError, ClientError):
+                self.log.exception(
+                    "Failed to stop %s, launched for a superseded submission of %s", arn, ecs_task.key
+                )
 
     def _report_failed_workload(
         self, key: WorkloadKey, task: EcsExecutorTask | None, queued_dttm: datetime | None
